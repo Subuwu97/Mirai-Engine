@@ -1,0 +1,14 @@
+{
+  "name": "mirai-engine",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Installs, configures and supervises ACE-Step 1.5 on the GPU machine for Mirai Music",
+  "type": "module",
+  "main": "server.js",
+  "scripts": {
+    "start": "node --env-file-if-exists=.env server.js"
+  },
+  "engines": {
+    "node": ">=20.12"
+  }
+}
