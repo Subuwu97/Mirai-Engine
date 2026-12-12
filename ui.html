@@ -344,7 +344,8 @@
         return '<div><b>' + esc(g.name) + '</b>' + (g.suggestedGfx ? ' <span class="muted small">· GFX ' + g.suggestedGfx + '</span>' : '') + '</div>' +
           '<div class="meter"><div style="width:' + pct.toFixed(1) + '%"></div></div>' +
           '<div class="small muted">' + (g.memUsedMB / 1024).toFixed(1) + ' / ' + (g.memTotalMB / 1024).toFixed(1) + ' GB VRAM · ' + g.utilization + '% busy · ' + g.tempC + '°C</div>';
-      }).join('<hr style="border:0;border-top:1px solid var(--line);width:100%">');
+      }).join('<hr style="border:0;border-top:1px solid var(--line);width:100%">') +
+        ((st.gpu.ignored && st.gpu.ignored.length) ? '<div class="small muted">Ignored: ' + st.gpu.ignored.map(esc).join(', ') + ' (built-in graphics)</div>' : '');
     } else {
       setPill($('gpuPill'), 'warn', 'not detected');
       $('gpuBox').innerHTML = '<div class="note warn">' + esc((st.gpu && st.gpu.note) || 'No GPU info') +

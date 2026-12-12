@@ -10,7 +10,7 @@ import { spawn, execFile } from 'node:child_process';
 import { randomBytes, timingSafeEqual } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 
-const VERSION = '0.2.1';
+const VERSION = '0.2.2';
 const IS_WIN = process.platform === 'win32';
 // Hosting platforms (Hexaris, Docker panels…) hand the app its port in PORT — that has to win.
 const PORT = Number(process.env.PORT || process.env.ENGINE_PORT || 8010);
@@ -120,6 +120,21 @@ const AMD_DEVICES = {
   '0x73ef': ['Radeon RX 6650 XT / 6600 XT', '10.3.0'],
 };
 
+/** GPU agents in the order ROCm/HIP numbers them, from the KFD topology (null if unavailable). */
+function kfdGpus() {
+  const base = '/sys/class/kfd/kfd/topology/nodes';
+  let nodes;
+  try { nodes = fs.readdirSync(base).filter((n) => /^\d+$/.test(n)).sort((a, b) => a - b); } catch { return null; }
+  const gpus = [];
+  for (const n of nodes) {
+    let props = '';
+    try { props = fs.readFileSync(`${base}/${n}/properties`, 'utf8'); } catch { continue; }
+    const kv = Object.fromEntries(props.split('\n').map((l) => l.trim().split(/\s+/)).filter((x) => x.length === 2));
+    if (Number(kv.simd_count) > 0) gpus.push({ node: Number(n), renderMinor: Number(kv.drm_render_minor), gfx: kv.gfx_target_version });
+  }
+  return gpus;
+}
+
 /** GPUs the kernel knows about, read from /sys (no vendor tools needed). */
 function sysfsGpus() {
   if (IS_WIN) return [];
@@ -135,7 +150,10 @@ function sysfsGpus() {
     if (vendor === '0x1002') {
       const known = AMD_DEVICES[id];
       const total = Number(read(`${dev}/mem_info_vram_total`)) || 0;
-      if (!total && !known) continue; // skip APU/display-only parts we can't use
+      // Integrated graphics (Ryzen iGPU) has only a small carve-out of VRAM and isn't worth running a model on.
+      const integrated = !known && total < 2 * 1024 ** 3;
+      let renderMinor = null;
+      try { const r = fs.readdirSync(`${dev}/drm`).find((d) => /^renderD\d+$/.test(d)); if (r) renderMinor = Number(r.slice(7)); } catch { /* none */ }
       let temp = 0;
       try {
         const hw = fs.readdirSync(`${dev}/hwmon`)[0];
@@ -143,7 +161,8 @@ function sysfsGpus() {
       } catch { /* no sensor */ }
       out.push({
         vendor: 'amd', card: c, pciId: id,
-        name: read(`${dev}/product_name`) || (known ? known[0] : `AMD GPU (${id})`),
+        name: read(`${dev}/product_name`) || (known ? known[0] : integrated ? `Integrated Radeon graphics (${id})` : `AMD GPU (${id})`),
+        integrated, renderMinor,
         suggestedGfx: known ? known[1] : '',
         memTotalMB: Math.round(total / 1048576),
         memUsedMB: Math.round((Number(read(`${dev}/mem_info_vram_used`)) || 0) / 1048576),
@@ -157,15 +176,33 @@ function sysfsGpus() {
   // ROCm numbers GPUs in PCI order; sort the same way so “GPU 0/1” matches HIP_VISIBLE_DEVICES.
   const pci = (g) => { try { return fs.realpathSync(`/sys/class/drm/${g.card}/device`); } catch { return g.card; } };
   out.sort((a, b) => pci(a).localeCompare(pci(b)));
+  const kfd = kfdGpus();
   let amdIndex = 0;
-  for (const g of out) if (g.vendor === 'amd') g.rocmIndex = amdIndex++;
+  for (const g of out) {
+    if (g.vendor !== 'amd') continue;
+    if (kfd?.length) {
+      const i = kfd.findIndex((k) => k.renderMinor === g.renderMinor);
+      g.rocmIndex = i >= 0 ? i : null;   // exact: matches HIP_VISIBLE_DEVICES numbering
+    } else {
+      g.rocmIndex = amdIndex++;          // best guess: PCI order (iGPU included, as ROCm usually lists it)
+    }
+  }
   return out;
 }
 
 /** Can this process actually use the AMD compute device? */
 function amdAccess() {
   if (IS_WIN) return { ok: true };
-  if (!fs.existsSync('/dev/kfd')) return { ok: false, reason: '/dev/kfd is missing, so the amdgpu compute driver isn\'t available here (or this app runs in a container without the GPU passed through).' };
+  if (!fs.existsSync('/dev/kfd')) {
+    const seen = fs.existsSync('/sys/class/drm') && sysfsGpus().some((g) => g.vendor === 'amd' && !g.integrated);
+    return {
+      ok: false,
+      code: 'no-kfd',
+      reason: seen
+        ? 'The card is visible but /dev/kfd (the GPU compute device) isn\'t. This app is probably running in a container or sandbox. Pass /dev/kfd and /dev/dri through to it (and the video + render groups). If /dev/kfd is also missing on the host, the amdgpu driver\'s compute part (KFD) isn\'t enabled there.'
+        : '/dev/kfd is missing, so the amdgpu compute driver isn\'t available here.',
+    };
+  }
   try { fs.accessSync('/dev/kfd', fs.constants.R_OK | fs.constants.W_OK); }
   catch { return { ok: false, reason: `The user running the engine (${os.userInfo().username}) can't open /dev/kfd. Add it to the "render" and "video" groups, then restart the engine.` }; }
   return { ok: true };
@@ -268,12 +305,16 @@ function installSteps() {
 }
 
 function autoPickAmd() {
-  const amd = sysfsGpus().filter((x) => x.vendor === 'amd');
-  // Several cards with different architectures can't share one GFX override: use the biggest one only.
-  if (amd.length > 1 && state.rocm.device === '') {
+  const all = sysfsGpus().filter((x) => x.vendor === 'amd');
+  const amd = all.filter((x) => !x.integrated);
+  // One GFX override applies to every visible GPU, and an iGPU can steal "GPU 0":
+  // pin the model to the biggest discrete card whenever ROCm would see more than one GPU.
+  if (amd.length && all.length > 1 && state.rocm.device === '') {
     const best = [...amd].sort((a, b) => b.memTotalMB - a.memTotalMB)[0];
-    state.rocm.device = String(best.rocmIndex);
-    log('manager', `Several AMD GPUs found, so the model will use GPU ${best.rocmIndex}: ${best.name}. Change it in Model settings.`);
+    if (best.rocmIndex != null) {
+      state.rocm.device = String(best.rocmIndex);
+      log('manager', `Several AMD GPUs visible (${all.map((g) => g.name).join(', ')}), so the model will use GPU ${best.rocmIndex}: ${best.name}. Change it in Model settings.`);
+    }
   }
   const chosen = amd.find((x) => String(x.rocmIndex) === state.rocm.device) || amd[0];
   if (!state.rocm.gfx && chosen?.suggestedGfx) {
@@ -453,9 +494,11 @@ async function gpuInfo() {
   const sys = sysfsGpus().filter((g) => g.vendor === 'amd');
   const a = await amdInfo();
   if (a.available || sys.length) {
-    const gpus = a.available ? a.gpus.map((g, i) => ({ ...g, suggestedGfx: sys[i]?.suggestedGfx || '' })) : sys;
+    const dgpu = sys.filter((g) => !g.integrated);
+    const gpus = a.available ? a.gpus.map((g, i) => ({ ...g, suggestedGfx: dgpu[i]?.suggestedGfx || '', rocmIndex: dgpu[i]?.rocmIndex ?? i })) : dgpu;
+    const ignored = sys.filter((g) => g.integrated).map((g) => g.name);
     const access = amdAccess();
-    return { available: true, vendor: 'amd', source: a.available ? 'rocm-smi' : 'kernel', gpus, access };
+    return { available: gpus.length > 0, vendor: 'amd', source: a.available ? 'rocm-smi' : 'kernel', gpus, ignored, access };
   }
   return {
     available: false,

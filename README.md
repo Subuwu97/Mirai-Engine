@@ -47,6 +47,12 @@ The engine detects AMD cards (`rocm-smi`), or you can pick **GPU type → AMD Ra
 
 **No GPU tools needed.** On HexOS/TrueNAS and similar systems without `rocm-smi`, the engine finds Radeons through the kernel driver (`/dev/kfd`, `/sys/class/drm`). ROCm PyTorch brings its own runtime libraries. The user running the engine must be able to open `/dev/kfd`, so add it to the `render` and `video` groups if the dashboard says otherwise.
 
+**`/dev/kfd` missing?** If the dashboard can see your card but says `/dev/kfd` is missing, the app is running in a container or sandbox. Check on the host with `ls -l /dev/kfd /dev/dri`. If they exist there, pass them through to the app:
+- Docker: `--device /dev/kfd --device /dev/dri --group-add video --group-add render`
+- systemd: allow the devices (`DeviceAllow=/dev/kfd rw`, `DeviceAllow=/dev/dri rw`) and don't use `PrivateDevices=yes`
+
+Built-in Ryzen graphics are ignored, and the model is pinned to the discrete card using ROCm's own GPU order.
+
 **Several AMD cards?** One GFX override applies to every visible card, so the engine pins the model to one card (`HIP_VISIBLE_DEVICES`), the biggest by default. You can choose another under *Which AMD GPU runs the model*.
 
 **GFX override** (picked automatically for known cards): RDNA3 cards need it: `11.0.0` for RX 7900 XT/XTX and RX 9070 XT, `11.0.1` for RX 7800/7700 XT, `11.0.2` for RX 7600, and RX 6000 cards (e.g. 6700 XT) commonly use `10.3.0`. You can change it in Model settings. ROCm drivers must already work on the machine (`rocm-smi` should list the card). Windows ROCm needs Python 3.12, which the engine fetches through uv. The Windows ROCm route is less tested than Linux.
