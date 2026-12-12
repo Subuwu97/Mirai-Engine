@@ -1,0 +1,452 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Mirai Engine</title>
+<style>
+  :root {
+    --bg: #120d1f; --bg2: #1b1430; --card: #221a3b; --line: #3a2d5e; --text: #f4eefe; --muted: #a99bc9;
+    --pink: #ff7ac6; --purple: #a78bfa; --cyan: #7dd3fc; --green: #6ee7b7; --red: #fb7185; --amber: #fcd34d;
+    color-scheme: dark;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; min-height: 100vh; color: var(--text); font: 15px/1.5 system-ui, 'Segoe UI', sans-serif;
+    background: radial-gradient(900px 500px at 10% -10%, #3b1d5e 0%, transparent 60%),
+                radial-gradient(700px 400px at 110% 10%, #4a1a46 0%, transparent 55%), var(--bg);
+  }
+  button, input, select { font: inherit; color: inherit; }
+  code { background: var(--bg2); padding: 1px 6px; border-radius: 5px; font-size: .85em; }
+  .hidden { display: none !important; }
+  .muted { color: var(--muted); }
+  .small { font-size: .82rem; }
+
+  header {
+    display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 14px 28px;
+    border-bottom: 1px solid var(--line); background: rgb(18 13 31 / .75); backdrop-filter: blur(8px); position: sticky; top: 0; z-index: 5;
+  }
+  .brand { display: flex; align-items: center; gap: 10px; font-size: 1.3rem; }
+  .logo { width: 36px; height: 36px; border-radius: 12px; display: grid; place-items: center; background: linear-gradient(135deg, var(--pink), var(--purple)); }
+  .brand b { background: linear-gradient(90deg, var(--pink), var(--purple)); -webkit-background-clip: text; background-clip: text; color: transparent; }
+  main { max-width: 1200px; margin: 0 auto; padding: 22px 28px 60px; display: flex; flex-direction: column; gap: 16px; }
+  .grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 16px; }
+  .grid2 { display: grid; grid-template-columns: 1fr 1fr; gap: 16px; }
+  @media (max-width: 950px) { .grid, .grid2 { grid-template-columns: 1fr; } main { padding: 16px; } }
+  .card { background: var(--card); border: 1px solid var(--line); border-radius: 16px; padding: 18px; display: flex; flex-direction: column; gap: 10px; }
+  .card h3 { margin: 0; font-size: 1rem; display: flex; align-items: center; gap: 8px; }
+  .head { display: flex; justify-content: space-between; align-items: center; gap: 10px; flex-wrap: wrap; }
+  .row { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+  .big { font-size: 1.6rem; font-weight: 800; }
+
+  .btn { border: 1px solid var(--line); background: var(--bg2); border-radius: 10px; padding: 8px 14px; cursor: pointer; text-decoration: none; display: inline-flex; align-items: center; gap: 6px; }
+  .btn:hover:not(:disabled) { border-color: var(--purple); }
+  .btn:disabled { opacity: .5; cursor: not-allowed; }
+  .btn.primary { border: none; color: #fff; font-weight: 800; background: linear-gradient(90deg, var(--pink), var(--purple)); box-shadow: 0 6px 24px #ff7ac644; }
+  .btn.danger { color: var(--red); }
+  .link { background: none; border: none; color: var(--cyan); cursor: pointer; padding: 0; }
+
+  .pill { font-size: .72rem; font-weight: 700; padding: 2px 9px; border-radius: 999px; border: 1px solid var(--line); color: var(--muted); white-space: nowrap; }
+  .pill.running, .pill.ok { color: var(--green); border-color: #6ee7b766; }
+  .pill.starting, .pill.stopping, .pill.warn { color: var(--amber); border-color: #fbbf2466; }
+  .pill.crashed, .pill.bad { color: var(--red); border-color: #fb718566; }
+  .dot { width: 9px; height: 9px; border-radius: 50%; background: var(--red); display: inline-block; }
+  .dot.on { background: var(--green); box-shadow: 0 0 10px var(--green); }
+
+  .meter { height: 8px; border-radius: 4px; background: var(--bg2); border: 1px solid var(--line); overflow: hidden; }
+  .meter > div { height: 100%; background: linear-gradient(90deg, var(--cyan), var(--purple), var(--pink)); transition: width .4s; }
+  .note { padding: 8px 12px; border-radius: 10px; font-size: .85rem; }
+  .note.warn { background: #fbbf2414; border: 1px solid #fbbf2455; color: #fde68a; }
+  .note.err { background: #fb71851a; border: 1px solid #fb718566; color: #fecdd3; }
+  .note.ok { background: #6ee7b71a; border: 1px solid #6ee7b766; color: #a7f3d0; }
+  .note.info { background: var(--bg2); border: 1px solid var(--line); color: var(--muted); }
+
+  label.f { display: flex; flex-direction: column; gap: 5px; min-width: 0; }
+  label.f > span { font-size: .78rem; font-weight: 700; color: var(--muted); letter-spacing: .03em; }
+  input, select { background: var(--bg2); border: 1px solid var(--line); border-radius: 10px; padding: 9px 11px; outline: none; width: 100%; min-width: 0; }
+  input:focus, select:focus { border-color: var(--purple); }
+  .check { display: flex; gap: 8px; align-items: center; font-size: .88rem; color: var(--muted); }
+  .check input { width: auto; }
+  .form { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
+  @media (max-width: 700px) { .form { grid-template-columns: 1fr; } }
+
+  .spinner { width: 12px; height: 12px; border: 2px solid currentColor; border-right-color: transparent; border-radius: 50%; animation: spin .8s linear infinite; display: inline-block; }
+  @keyframes spin { to { transform: rotate(360deg); } }
+
+  .tabs { display: flex; gap: 4px; background: var(--bg2); padding: 4px; border-radius: 10px; border: 1px solid var(--line); }
+  .tabs button { border: none; background: none; padding: 4px 10px; border-radius: 7px; cursor: pointer; color: var(--muted); font-size: .85rem; }
+  .tabs button.active { background: var(--card); color: var(--text); }
+  pre.log {
+    margin: 0; height: 360px; overflow: auto; background: #0b0814; border: 1px solid var(--line); border-radius: 10px; padding: 8px 10px;
+    font: .76rem/1.45 ui-monospace, 'Cascadia Code', Consolas, monospace; white-space: pre-wrap; word-break: break-word;
+  }
+  .ll .t { color: #6b5f8a; margin-right: 8px; }
+  .ll .s { display: inline-block; min-width: 62px; margin-right: 6px; color: var(--pink); }
+  .ll.api .s { color: var(--cyan); } .ll.ui .s { color: var(--green); } .ll.install .s { color: var(--amber); }
+
+  .login { min-height: 100vh; display: grid; place-items: center; padding: 20px; }
+  .login .card { width: min(440px, 100%); padding: 28px; }
+  .toast { position: fixed; bottom: 22px; left: 50%; transform: translateX(-50%); background: #2d2350; border: 1px solid var(--purple); padding: 10px 18px; border-radius: 12px; box-shadow: 0 10px 30px #0008; z-index: 50; }
+  .steps { margin: 0; padding-left: 20px; color: var(--muted); font-size: .88rem; }
+  .steps li { margin: 4px 0; }
+</style>
+</head>
+<body>
+
+<!-- ---------- Login ---------- -->
+<div id="login" class="login hidden">
+  <form class="card" id="loginForm">
+    <div class="brand"><span class="logo">🖥</span><span>Mirai <b>Engine</b></span></div>
+    <p class="muted">Enter the <b>engine token</b>. It's printed in this app's log as <code>Engine token: …</code> (in Hexaris, open the app's logs).</p>
+    <label class="f"><span>Engine token</span><input id="tokenInput" type="password" autocomplete="current-password" autofocus /></label>
+    <div id="loginErr" class="note err hidden"></div>
+    <button class="btn primary" style="justify-content:center">Unlock</button>
+  </form>
+</div>
+
+<!-- ---------- Dashboard ---------- -->
+<div id="app" class="hidden">
+  <header>
+    <div class="brand"><span class="logo">🖥</span><span>Mirai <b>Engine</b></span> <span class="muted small" id="hostLine"></span></div>
+    <div class="row">
+      <span class="small"><span id="topDot" class="dot"></span> <span id="topStatus">…</span></span>
+      <button class="btn" id="logoutBtn">Lock</button>
+    </div>
+  </header>
+
+  <main>
+    <div id="connErr" class="note err hidden"></div>
+
+    <!-- Getting started -->
+    <div id="welcome" class="card hidden">
+      <h3>👋 Let's get the music model running</h3>
+      <ol class="steps">
+        <li><b>Install ACE-Step</b>: downloads the source and Python packages (a few GB).</li>
+        <li><b>Pick models</b> to suit your GPU and click <b>Save</b>.</li>
+        <li><b>Start</b> the model. The first start downloads the model weights.</li>
+        <li>In <b>Mirai Music → Settings → Connection</b>, use <code id="aceAddr">http://this-machine:8001</code>.</li>
+      </ol>
+    </div>
+
+    <!-- Overview -->
+    <div class="grid">
+      <div class="card">
+        <div class="head"><h3>🎮 GPU</h3><span id="gpuPill" class="pill">…</span></div>
+        <div id="gpuBox"></div>
+      </div>
+
+      <div class="card">
+        <div class="head"><h3>📦 ACE-Step</h3><span id="installPill" class="pill">…</span></div>
+        <div class="small muted" id="toolsLine"></div>
+        <div id="jobBox" class="note info hidden"></div>
+        <div class="row">
+          <button class="btn primary" id="installBtn">⤓ Install ACE-Step</button>
+          <button class="btn hidden" id="updateBtn">↻ Update</button>
+        </div>
+        <div class="small muted" id="diskLine"></div>
+      </div>
+
+      <div class="card">
+        <div class="head"><h3>🎵 Music model</h3><span id="apiPill" class="pill">…</span></div>
+        <div class="big" id="apiModel">—</div>
+        <div class="small muted" id="apiLine"></div>
+        <div class="row">
+          <button class="btn primary" id="startBtn">▶ Start</button>
+          <button class="btn hidden" id="restartBtn">↻ Restart</button>
+          <button class="btn danger hidden" id="stopBtn">■ Stop</button>
+        </div>
+      </div>
+    </div>
+
+    <div class="grid2">
+      <!-- Model settings -->
+      <form class="card" id="cfgForm">
+        <div class="head"><h3>⚙ Model settings</h3><span id="cfgPill" class="pill hidden warn">unsaved</span></div>
+        <div class="form">
+          <label class="f"><span>Audio model (DiT)</span>
+            <select name="ACESTEP_CONFIG_PATH">
+              <option value="acestep-v15-turbo">acestep-v15-turbo · fastest · small GPUs</option>
+              <option value="acestep-v15-sft">acestep-v15-sft · better quality</option>
+              <option value="acestep-v15-base">acestep-v15-base · for fine-tuning</option>
+              <option value="acestep-v15-xl-turbo">acestep-v15-xl-turbo · XL, fast · 12 GB+</option>
+              <option value="acestep-v15-xl-sft">acestep-v15-xl-sft · best quality · 12–20 GB+</option>
+              <option value="acestep-v15-xl-base">acestep-v15-xl-base · XL for fine-tuning</option>
+            </select>
+          </label>
+          <label class="f"><span>Planner / lyrics model (LM)</span>
+            <select name="ACESTEP_LM_MODEL_PATH">
+              <option value="acestep-5Hz-lm-0.6B">0.6B · lightest</option>
+              <option value="acestep-5Hz-lm-1.7B">1.7B · balanced</option>
+              <option value="acestep-5Hz-lm-4B">4B · smartest, most VRAM</option>
+            </select>
+          </label>
+          <label class="f"><span>Second audio model (optional)</span>
+            <select name="ACESTEP_CONFIG_PATH2">
+              <option value="">None</option>
+              <option>acestep-v15-turbo</option><option>acestep-v15-sft</option><option>acestep-v15-base</option>
+              <option>acestep-v15-xl-turbo</option><option>acestep-v15-xl-sft</option><option>acestep-v15-xl-base</option>
+            </select>
+          </label>
+          <label class="f"><span>API port</span><input name="ACESTEP_API_PORT" type="number" min="1" max="65535" /></label>
+          <label class="f"><span>Listen on</span>
+            <select name="ACESTEP_API_HOST">
+              <option value="0.0.0.0">All networks (Mirai Music on another machine)</option>
+              <option value="127.0.0.1">This machine only</option>
+            </select>
+          </label>
+          <label class="f"><span>API key (optional)</span><input name="ACESTEP_API_KEY" type="password" placeholder="none" autocomplete="new-password" /></label>
+        </div>
+        <label class="check"><input type="checkbox" name="autoStart" /> Start the model automatically when the engine starts</label>
+        <label class="check"><input type="checkbox" name="autoRestart" /> Restart it automatically if it crashes</label>
+        <div class="row" style="justify-content:flex-end">
+          <span id="cfgRestartNote" class="small muted hidden">Restart the model to apply.</span>
+          <button type="button" class="btn hidden" id="cfgRestartBtn">↻ Restart now</button>
+          <button class="btn primary" id="cfgSave" disabled>Save settings</button>
+        </div>
+      </form>
+
+      <!-- Web UI / training + connect info -->
+      <div style="display:flex;flex-direction:column;gap:16px">
+        <div class="card">
+          <div class="head"><h3>🎓 Training &amp; ACE-Step web UI</h3><span id="uiPill" class="pill">…</span></div>
+          <p class="small muted" style="margin:0">ACE-Step's own Gradio app. Use its <b>LoRA Training</b> tab to teach it your style. It uses extra VRAM alongside the API, so stop it when you're done.</p>
+          <div class="row">
+            <button class="btn" id="uiStartBtn">▶ Start web UI</button>
+            <button class="btn danger hidden" id="uiStopBtn">■ Stop</button>
+            <a class="btn hidden" id="uiOpen" target="_blank" rel="noreferrer">Open ↗</a>
+          </div>
+        </div>
+        <div class="card">
+          <h3>🔗 Connect Mirai Music</h3>
+          <div class="small">ACE-Step address for <b>Settings → Connection</b>:</div>
+          <div class="row"><code id="connAce" style="font-size:.95rem">…</code><button class="btn" data-copy="connAce">Copy</button></div>
+          <div class="small">Or use <b>Settings → Engine (GPU)</b> with this engine's address:</div>
+          <div class="row"><code id="connEngine" style="font-size:.95rem">…</code><button class="btn" data-copy="connEngine">Copy</button></div>
+        </div>
+      </div>
+    </div>
+
+    <!-- Logs -->
+    <div class="card">
+      <div class="head">
+        <h3>📜 Log</h3>
+        <div class="row">
+          <div class="tabs" id="logTabs">
+            <button data-f="all" class="active">All</button>
+            <button data-f="install">Install</button>
+            <button data-f="api">Model</button>
+            <button data-f="ui">Web UI</button>
+          </div>
+          <button class="link" id="logClear">Clear</button>
+        </div>
+      </div>
+      <pre class="log" id="log"><span class="muted">Nothing yet.</span></pre>
+    </div>
+  </main>
+</div>
+
+<div id="toast" class="toast hidden"></div>
+
+<script>
+(() => {
+  const $ = (id) => document.getElementById(id);
+  const LABEL = { stopped: 'Stopped', starting: 'Starting…', running: 'Running', crashed: 'Crashed', stopping: 'Stopping…' };
+  let token = localStorage.getItem('mirai-engine-token') || '';
+  let st = null, cfgDirty = false, logAfter = 0, logLines = [], logFilter = 'all', stick = true, timers = [];
+
+  const toast = (msg) => { const t = $('toast'); t.textContent = msg; t.classList.remove('hidden'); clearTimeout(toast.t); toast.t = setTimeout(() => t.classList.add('hidden'), 3500); };
+  const show = (el, on) => el.classList.toggle('hidden', !on);
+  const esc = (s) => String(s).replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
+
+  async function call(method, path, body) {
+    const res = await fetch(path, {
+      method,
+      headers: { Authorization: 'Bearer ' + token, ...(body ? { 'Content-Type': 'application/json' } : {}) },
+      body: body ? JSON.stringify(body) : undefined,
+    });
+    const json = await res.json().catch(() => ({}));
+    if (res.status === 401) { lock('That token is not right.'); throw new Error('Unauthorized'); }
+    if (!res.ok) throw new Error(json.error || 'Request failed (' + res.status + ')');
+    return json;
+  }
+
+  // ---------- auth ----------
+  function lock(err) {
+    timers.forEach(clearInterval); timers = [];
+    token = ''; localStorage.removeItem('mirai-engine-token');
+    show($('app'), false); show($('login'), true);
+    $('loginErr').textContent = err || ''; show($('loginErr'), !!err);
+    $('tokenInput').focus();
+  }
+  async function unlock() {
+    try {
+      await call('GET', '/status');
+      localStorage.setItem('mirai-engine-token', token);
+      show($('login'), false); show($('app'), true);
+      refresh(); pollLogs();
+      timers.push(setInterval(refresh, 3000), setInterval(pollLogs, 1500));
+    } catch (e) { if (e.message !== 'Unauthorized') lock(e.message); }
+  }
+  $('loginForm').onsubmit = (e) => { e.preventDefault(); token = $('tokenInput').value.trim(); if (token) unlock(); };
+  $('logoutBtn').onclick = () => lock();
+
+  // ---------- status ----------
+  async function refresh() {
+    try { st = await call('GET', '/status'); show($('connErr'), false); render(); }
+    catch (e) { if (e.message !== 'Unauthorized') { $('connErr').textContent = 'Lost contact with the engine: ' + e.message; show($('connErr'), true); } }
+  }
+
+  function setPill(el, cls, text) { el.className = 'pill ' + (cls || ''); el.textContent = text; }
+
+  function render() {
+    const host = location.hostname;
+    const job = st.job, jobRunning = job && job.status === 'running';
+    const api = st.api, ui = st.ui, env = st.config.env;
+    $('hostLine').textContent = '· ' + st.hostname + ' · v' + st.version;
+
+    // top status
+    $('topDot').className = 'dot' + (api.status === 'running' ? ' on' : '');
+    $('topStatus').textContent = api.status === 'running' ? 'Model running' : (LABEL[api.status] || api.status);
+
+    // welcome
+    show($('welcome'), !st.installed || api.status === 'stopped');
+    $('aceAddr').textContent = 'http://' + host + ':' + (env.ACESTEP_API_PORT || 8001);
+
+    // GPU
+    if (st.gpu && st.gpu.available) {
+      setPill($('gpuPill'), 'ok', st.gpu.gpus.length + ' found');
+      $('gpuBox').innerHTML = st.gpu.gpus.map((g) => {
+        const pct = (g.memUsedMB / g.memTotalMB) * 100;
+        return '<div><b>' + esc(g.name) + '</b></div>' +
+          '<div class="meter"><div style="width:' + pct.toFixed(1) + '%"></div></div>' +
+          '<div class="small muted">' + (g.memUsedMB / 1024).toFixed(1) + ' / ' + (g.memTotalMB / 1024).toFixed(1) + ' GB VRAM · ' + g.utilization + '% busy · ' + g.tempC + '°C</div>';
+      }).join('<hr style="border:0;border-top:1px solid var(--line);width:100%">');
+    } else {
+      setPill($('gpuPill'), 'warn', 'not detected');
+      $('gpuBox').innerHTML = '<div class="note warn">' + esc((st.gpu && st.gpu.note) || 'No GPU info') +
+        '<br>The model needs an NVIDIA GPU with drivers installed on this machine. If this app runs in a container, it needs GPU access passed through.</div>';
+    }
+
+    // Install
+    setPill($('installPill'), st.installed ? 'ok' : 'bad', st.installed ? 'Installed' : 'Not installed');
+    $('toolsLine').innerHTML = 'git ' + (st.tools.git ? '✓' : '<span style="color:var(--red)">✕ missing</span>') +
+      ' · uv ' + (st.tools.uv ? '✓' : '<span class="muted">will be installed</span>') + '<br><span class="muted">' + esc(st.aceDir) + '</span>';
+    show($('installBtn'), !st.installed); show($('updateBtn'), st.installed);
+    $('installBtn').disabled = jobRunning; $('updateBtn').disabled = jobRunning;
+    if (job) {
+      show($('jobBox'), true);
+      $('jobBox').className = 'note ' + (job.status === 'failed' ? 'err' : job.status === 'done' ? 'ok' : 'info');
+      $('jobBox').innerHTML = (jobRunning ? '<span class="spinner"></span> ' : '') + '<b>' + esc(job.name) + ':</b> ' +
+        esc(jobRunning ? job.step : job.status === 'done' ? 'finished ✓' : 'failed: ' + job.error);
+    } else show($('jobBox'), false);
+    $('diskLine').textContent = st.disk ? st.disk.freeGB + ' GB free of ' + st.disk.totalGB + ' GB' + (!st.installed && st.disk.freeGB < 25 ? ' (about 20 GB or more is needed)' : '') : '';
+
+    // API
+    setPill($('apiPill'), api.status, LABEL[api.status] || api.status);
+    $('apiModel').textContent = env.ACESTEP_CONFIG_PATH || '—';
+    $('apiLine').textContent = 'LM ' + (env.ACESTEP_LM_MODEL_PATH || '—') + ' · port ' + api.port +
+      (api.startedAt ? ' · up ' + ago(api.startedAt) : '') + (api.lastError ? ' · last exit: ' + api.lastError : '') + (api.restartPending ? ' · restarting soon…' : '') +
+      (api.status === 'starting' ? ' · first start downloads the model weights, watch the log' : '');
+    const apiUp = ['running', 'starting', 'stopping'].includes(api.status);
+    show($('startBtn'), !apiUp); show($('restartBtn'), apiUp); show($('stopBtn'), apiUp);
+    $('startBtn').disabled = !st.installed || jobRunning;
+
+    // UI
+    setPill($('uiPill'), ui.status, LABEL[ui.status] || ui.status);
+    const uiUp = ['running', 'starting', 'stopping'].includes(ui.status);
+    show($('uiStartBtn'), !uiUp); show($('uiStopBtn'), uiUp); show($('uiOpen'), ui.status === 'running');
+    $('uiStartBtn').disabled = !st.installed || jobRunning;
+    $('uiOpen').href = 'http://' + host + ':' + ui.port;
+
+    // Connect info
+    $('connAce').textContent = 'http://' + host + ':' + (env.ACESTEP_API_PORT || 8001);
+    $('connEngine').textContent = location.origin;
+
+    // Config form (don't clobber edits in progress)
+    if (!cfgDirty) fillForm();
+  }
+
+  function ago(t) { const s = Math.round((Date.now() - t) / 1000); return s < 60 ? s + 's' : s < 3600 ? Math.round(s / 60) + 'm' : (s / 3600).toFixed(1) + 'h'; }
+
+  // ---------- config ----------
+  const form = $('cfgForm');
+  function ensureOption(sel, v) { if (v && ![...sel.options].some((o) => o.value === v)) sel.add(new Option(v, v)); }
+  function fillForm() {
+    const env = st.config.env;
+    for (const el of form.elements) {
+      if (!el.name) continue;
+      if (el.type === 'checkbox') el.checked = !!st.config[el.name];
+      else if (el.name === 'ACESTEP_API_KEY') { el.value = ''; el.placeholder = st.config.hasApiKey ? '•••••• (saved, leave blank to keep)' : 'none'; }
+      else { if (el.tagName === 'SELECT') ensureOption(el, env[el.name]); el.value = env[el.name] ?? ''; }
+    }
+  }
+  form.addEventListener('input', () => { cfgDirty = true; show($('cfgPill'), true); $('cfgSave').disabled = false; });
+  form.onsubmit = async (e) => {
+    e.preventDefault();
+    const env = {}, body = { env };
+    for (const el of form.elements) {
+      if (!el.name) continue;
+      if (el.type === 'checkbox') body[el.name] = el.checked;
+      else if (el.name === 'ACESTEP_API_KEY') { if (el.value) env[el.name] = el.value; }
+      else env[el.name] = el.value;
+    }
+    try {
+      $('cfgSave').disabled = true;
+      const r = await call('PUT', '/config', body);
+      cfgDirty = false; show($('cfgPill'), false);
+      show($('cfgRestartNote'), r.restartNeeded); show($('cfgRestartBtn'), r.restartNeeded);
+      toast(r.restartNeeded ? 'Saved. Restart the model to apply.' : 'Saved ✓');
+      refresh();
+    } catch (err) { toast('⚠ ' + err.message); $('cfgSave').disabled = false; }
+  };
+  $('cfgRestartBtn').onclick = () => { show($('cfgRestartNote'), false); show($('cfgRestartBtn'), false); action('/api/restart', 'Restarting with new settings…'); };
+
+  // ---------- actions ----------
+  async function action(path, msg, btn) {
+    if (btn) btn.disabled = true;
+    try { await call('POST', path); toast(msg); } catch (e) { toast('⚠ ' + e.message); }
+    if (btn) btn.disabled = false;
+    refresh();
+  }
+  $('installBtn').onclick = (e) => action('/install', 'Installing. Watch the log below.', e.currentTarget);
+  $('updateBtn').onclick = (e) => { if (confirm('Update ACE-Step to the latest version? The model will restart if it is running.')) action('/update', 'Updating…', e.currentTarget); };
+  $('startBtn').onclick = (e) => action('/api/start', 'Starting the model…', e.currentTarget);
+  $('restartBtn').onclick = (e) => action('/api/restart', 'Restarting…', e.currentTarget);
+  $('stopBtn').onclick = (e) => action('/api/stop', 'Model stopped', e.currentTarget);
+  $('uiStartBtn').onclick = (e) => action('/ui/start', 'Starting the web UI…', e.currentTarget);
+  $('uiStopBtn').onclick = (e) => action('/ui/stop', 'Web UI stopped', e.currentTarget);
+  document.querySelectorAll('[data-copy]').forEach((b) => b.onclick = async () => {
+    try { await navigator.clipboard.writeText($(b.dataset.copy).textContent); toast('Copied'); } catch { toast('Copy failed, select it manually'); }
+  });
+
+  // ---------- logs ----------
+  async function pollLogs() {
+    try {
+      const r = await call('GET', '/logs?after=' + logAfter);
+      if (!r.lines.length) return;
+      logAfter = r.last;
+      logLines = logLines.concat(r.lines).slice(-2000);
+      renderLogs();
+    } catch { /* status shows errors */ }
+  }
+  function renderLogs() {
+    const box = $('log');
+    const lines = logFilter === 'all' ? logLines : logLines.filter((l) => l.src === logFilter || (logFilter === 'install' && l.src === 'manager'));
+    box.innerHTML = lines.length ? lines.map((l) =>
+      '<div class="ll ' + l.src + '"><span class="t">' + new Date(l.t).toLocaleTimeString() + '</span><span class="s">' + l.src + '</span>' + esc(l.text) + '</div>'
+    ).join('') : '<span class="muted">Nothing yet.</span>';
+    if (stick) box.scrollTop = box.scrollHeight;
+  }
+  $('log').addEventListener('scroll', (e) => { const b = e.currentTarget; stick = b.scrollHeight - b.scrollTop - b.clientHeight < 40; });
+  $('logTabs').onclick = (e) => {
+    const f = e.target.dataset.f; if (!f) return;
+    logFilter = f; [...$('logTabs').children].forEach((b) => b.classList.toggle('active', b.dataset.f === f)); stick = true; renderLogs();
+  };
+  $('logClear').onclick = async () => { try { await call('POST', '/logs/clear'); } catch {} logLines = []; renderLogs(); };
+
+  // ---------- boot ----------
+  if (token) unlock(); else lock();
+})();
+</script>
+</body>
+</html>

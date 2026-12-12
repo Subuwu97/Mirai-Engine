@@ -8,6 +8,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { spawn, execFile } from 'node:child_process';
 import { randomBytes, timingSafeEqual } from 'node:crypto';
+import { fileURLToPath } from 'node:url';
 
 const VERSION = '0.1.0';
 const IS_WIN = process.platform === 'win32';
@@ -18,6 +19,7 @@ const DATA = path.resolve(process.env.ENGINE_DATA || './engine-data');
 const REPO = process.env.ACE_REPO || 'https://github.com/ACE-Step/ACE-Step-1.5.git';
 const ACE_DIR = path.resolve(process.env.ACE_DIR || path.join(DATA, 'ACE-Step-1.5'));
 const STATE_FILE = path.join(DATA, 'state.json');
+const UI_HTML = fs.readFileSync(path.join(path.dirname(fileURLToPath(import.meta.url)), 'ui.html'), 'utf8');
 fs.mkdirSync(DATA, { recursive: true });
 
 // ---------------------------------------------------------------------------
@@ -387,16 +389,10 @@ const server = http.createServer(async (req, res) => {
   };
   if (req.method === 'OPTIONS') return send(204, {});
   if (url.pathname === '/health') return send(200, { ok: true, name: 'mirai-engine', version: VERSION });
-  if (url.pathname === '/' && req.method === 'GET') {
-    // Friendly page for when it's opened in a browser (never shows the token).
-    res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
-    return res.end(`<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width"><title>Mirai Engine</title>
-<body style="font-family:system-ui;background:#120d1f;color:#f4eefe;display:grid;place-items:center;min-height:100vh;margin:0">
-<div style="background:#221a3b;border:1px solid #3a2d5e;border-radius:16px;padding:28px 32px;max-width:520px">
-<h2 style="margin-top:0">🖥 Mirai Engine ${VERSION} is running</h2>
-<p>Host: <b>${os.hostname()}</b> · port ${PORT}<br>ACE-Step: <b>${isInstalled() ? 'installed' : 'not installed yet'}</b> · model: <b>${procs.api.status}</b></p>
-<p style="color:#a99bc9">Open <b>Mirai Music → ⚙ Settings → Engine (GPU)</b>, enter this page's address and the <b>Engine token</b> from this app's log.</p>
-</div></body>`);
+  if ((url.pathname === '/' || url.pathname === '/index.html') && req.method === 'GET') {
+    // The dashboard. It asks for the token itself, so serving the page is safe.
+    res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-cache' });
+    return res.end(UI_HTML);
   }
   if (!authorized(req)) return send(401, { error: 'Wrong or missing engine token' });
   const handler = routes[`${req.method} ${url.pathname}`];
@@ -413,7 +409,7 @@ server.on('error', (err) => {
 server.listen(PORT, HOST, () => {
   console.log(`Mirai Engine ${VERSION} on http://${HOST}:${PORT}`);
   console.log(`ACE-Step folder: ${ACE_DIR}`);
-  console.log(`Engine token: ${state.token}   ← paste this into Mirai Music → Settings → Engine`);
+  console.log(`Engine token: ${state.token}   ← use this to unlock the dashboard (open this app's address) or in Mirai Music → Settings → Engine`);
   log('manager', `Mirai Engine ${VERSION} started (${process.platform})`);
   if (state.autoStart && isInstalled() && findUv()) {
     try { start(procs.api); } catch (e) { log('manager', `Auto-start failed: ${e.message}`); }
