@@ -10,7 +10,7 @@ import { spawn, execFile } from 'node:child_process';
 import { randomBytes, timingSafeEqual } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 
-const VERSION = '0.2.0';
+const VERSION = '0.2.1';
 const IS_WIN = process.platform === 'win32';
 // Hosting platforms (Hexaris, Docker panels…) hand the app its port in PORT — that has to win.
 const PORT = Number(process.env.PORT || process.env.ENGINE_PORT || 8010);
@@ -44,7 +44,7 @@ function loadState() {
     uiPort: s.uiPort ?? 7860,
     backend: s.backend ?? 'auto',          // auto | nvidia | amd | cpu
     installedBackend: s.installedBackend ?? null,
-    rocm: { gfx: '', torchIndex: 'https://download.pytorch.org/whl/rocm6.0', ...(s.rocm || {}) },
+    rocm: { gfx: '', device: '', torchIndex: 'https://download.pytorch.org/whl/rocm6.0', ...(s.rocm || {}) },
     env: { ...DEFAULT_ENV, ...(s.env || {}) },
   };
 }
@@ -98,9 +98,82 @@ function findUv() {
 const findGit = () => process.env.GIT_PATH || which('git');
 // GPU backend. NVIDIA and CPU use ACE-Step's normal `uv sync` / `uv run` route.
 // AMD needs ROCm PyTorch in its own venv, because `uv run` would reinstall CUDA PyTorch over it.
+// Look for tools on PATH *and* in the usual absolute locations (app hosts often run with a minimal PATH).
+function findTool(name) {
+  const extra = IS_WIN
+    ? [`C:\\Windows\\System32\\${name}.exe`]
+    : [`/usr/bin/${name}`, `/usr/local/bin/${name}`, `/opt/rocm/bin/${name}`, `/usr/lib/wsl/lib/${name}`];
+  return which(name) || extra.find((p) => fs.existsSync(p)) || null;
+}
+
+const AMD_DEVICES = {
+  // PCI device id → [name, suggested HSA_OVERRIDE_GFX_VERSION]
+  '0x744c': ['Radeon RX 7900 XTX / XT / GRE', '11.0.0'],
+  '0x7448': ['Radeon PRO W7900', '11.0.0'],
+  '0x747e': ['Radeon RX 7800 XT / 7700 XT', '11.0.1'],
+  '0x7480': ['Radeon RX 7600 / 7600 XT', '11.0.2'],
+  '0x7550': ['Radeon RX 9070 XT / 9070', '11.0.0'],
+  '0x73bf': ['Radeon RX 6900 XT / 6800 XT / 6800', '10.3.0'],
+  '0x73af': ['Radeon RX 6900 XT', '10.3.0'],
+  '0x73df': ['Radeon RX 6700 XT / 6750 XT / 6700', '10.3.0'],
+  '0x73ff': ['Radeon RX 6600 XT / 6600', '10.3.0'],
+  '0x73ef': ['Radeon RX 6650 XT / 6600 XT', '10.3.0'],
+};
+
+/** GPUs the kernel knows about, read from /sys (no vendor tools needed). */
+function sysfsGpus() {
+  if (IS_WIN) return [];
+  const out = [];
+  let cards = [];
+  try { cards = fs.readdirSync('/sys/class/drm').filter((d) => /^card\d+$/.test(d)); } catch { return out; }
+  const read = (f) => { try { return fs.readFileSync(f, 'utf8').trim(); } catch { return null; } };
+  for (const c of cards) {
+    const dev = `/sys/class/drm/${c}/device`;
+    const vendor = read(`${dev}/vendor`);
+    if (!vendor) continue;
+    const id = read(`${dev}/device`);
+    if (vendor === '0x1002') {
+      const known = AMD_DEVICES[id];
+      const total = Number(read(`${dev}/mem_info_vram_total`)) || 0;
+      if (!total && !known) continue; // skip APU/display-only parts we can't use
+      let temp = 0;
+      try {
+        const hw = fs.readdirSync(`${dev}/hwmon`)[0];
+        temp = Math.round(Number(read(`${dev}/hwmon/${hw}/temp1_input`)) / 1000) || 0;
+      } catch { /* no sensor */ }
+      out.push({
+        vendor: 'amd', card: c, pciId: id,
+        name: read(`${dev}/product_name`) || (known ? known[0] : `AMD GPU (${id})`),
+        suggestedGfx: known ? known[1] : '',
+        memTotalMB: Math.round(total / 1048576),
+        memUsedMB: Math.round((Number(read(`${dev}/mem_info_vram_used`)) || 0) / 1048576),
+        utilization: Number(read(`${dev}/gpu_busy_percent`)) || 0,
+        tempC: temp,
+      });
+    } else if (vendor === '0x10de') {
+      out.push({ vendor: 'nvidia', card: c, pciId: id, name: `NVIDIA GPU (${id})`, memTotalMB: 0, memUsedMB: 0, utilization: 0, tempC: 0 });
+    }
+  }
+  // ROCm numbers GPUs in PCI order; sort the same way so “GPU 0/1” matches HIP_VISIBLE_DEVICES.
+  const pci = (g) => { try { return fs.realpathSync(`/sys/class/drm/${g.card}/device`); } catch { return g.card; } };
+  out.sort((a, b) => pci(a).localeCompare(pci(b)));
+  let amdIndex = 0;
+  for (const g of out) if (g.vendor === 'amd') g.rocmIndex = amdIndex++;
+  return out;
+}
+
+/** Can this process actually use the AMD compute device? */
+function amdAccess() {
+  if (IS_WIN) return { ok: true };
+  if (!fs.existsSync('/dev/kfd')) return { ok: false, reason: '/dev/kfd is missing, so the amdgpu compute driver isn\'t available here (or this app runs in a container without the GPU passed through).' };
+  try { fs.accessSync('/dev/kfd', fs.constants.R_OK | fs.constants.W_OK); }
+  catch { return { ok: false, reason: `The user running the engine (${os.userInfo().username}) can't open /dev/kfd. Add it to the "render" and "video" groups, then restart the engine.` }; }
+  return { ok: true };
+}
+
 function detectBackend() {
-  if (which('nvidia-smi')) return 'nvidia';
-  if (which('rocm-smi') || which('amd-smi') || fs.existsSync('/opt/rocm')) return 'amd';
+  if (findTool('nvidia-smi') || fs.existsSync('/proc/driver/nvidia/version')) return 'nvidia';
+  if (findTool('rocm-smi') || findTool('amd-smi') || fs.existsSync('/dev/kfd') || sysfsGpus().some((g) => g.vendor === 'amd')) return 'amd';
   return 'cpu';
 }
 const effectiveBackend = () => (state.backend === 'auto' ? detectBackend() : state.backend);
@@ -194,8 +267,27 @@ function installSteps() {
   ];
 }
 
+function autoPickAmd() {
+  const amd = sysfsGpus().filter((x) => x.vendor === 'amd');
+  // Several cards with different architectures can't share one GFX override: use the biggest one only.
+  if (amd.length > 1 && state.rocm.device === '') {
+    const best = [...amd].sort((a, b) => b.memTotalMB - a.memTotalMB)[0];
+    state.rocm.device = String(best.rocmIndex);
+    log('manager', `Several AMD GPUs found, so the model will use GPU ${best.rocmIndex}: ${best.name}. Change it in Model settings.`);
+  }
+  const chosen = amd.find((x) => String(x.rocmIndex) === state.rocm.device) || amd[0];
+  if (!state.rocm.gfx && chosen?.suggestedGfx) {
+    state.rocm.gfx = chosen.suggestedGfx;
+    log('manager', `Set GFX override ${chosen.suggestedGfx} for ${chosen.name}`);
+  }
+  saveState();
+}
+
 function pythonSteps(backend) {
-  const done = async () => { state.installedBackend = backend; saveState(); };
+  const done = async () => {
+    state.installedBackend = backend;
+    saveState();
+  };
   if (backend !== 'amd') {
     return [
       [`Installing Python packages for ${backend === 'cpu' ? 'CPU' : 'NVIDIA'} (uv sync, a few GB the first time)`, async () => {
@@ -217,11 +309,18 @@ function pythonSteps(backend) {
         await run('install', uv(), ['pip', 'install', '--python', py(), '-r', 'requirements-rocm.txt'], { cwd: ACE_DIR });
         await run('install', uv(), ['pip', 'install', '--python', py(), '--no-sources', '-e', '.'], { cwd: ACE_DIR });
       }],
-      ['Recording install', done],
+      ['Recording install', async () => { autoPickAmd(); await done(); }],
     ];
   }
   // Linux: ROCm PyTorch from the PyTorch index, then ACE-Step on top of it.
   return [
+    ['Checking AMD GPU access', async () => {
+      const a = amdAccess();
+      if (!a.ok) log('manager', `⚠ ${a.reason}`);
+      autoPickAmd();
+      const g = sysfsGpus().filter((x) => x.vendor === 'amd');
+      log('manager', g.length ? `Found ${g.map((x) => `${x.name} (${x.memTotalMB ? (x.memTotalMB / 1024).toFixed(0) + ' GB' : '?'})`).join(', ')}` : 'No AMD GPU listed in /sys/class/drm');
+    }],
     ['Creating Python environment for ROCm', async () => {
       await run('install', uv(), ['venv', '--python', '3.12', '--allow-existing', rocmVenvDir()], { cwd: ACE_DIR });
     }],
@@ -242,6 +341,7 @@ function pythonSteps(backend) {
 function rocmEnv() {
   const env = { ACESTEP_LM_BACKEND: 'pt', MIOPEN_FIND_MODE: 'FAST' };
   if (state.rocm.gfx) env.HSA_OVERRIDE_GFX_VERSION = state.rocm.gfx;
+  if (state.rocm.device !== '') env.HIP_VISIBLE_DEVICES = state.rocm.device;
   return env;
 }
 
@@ -347,16 +447,27 @@ function stop(p) {
 // ---------------------------------------------------------------------------
 // GPU info
 // ---------------------------------------------------------------------------
-function gpuInfo() {
-  return nvidiaInfo().then((n) => (n.available ? n : amdInfo().then((a) => (a.available ? a : {
+async function gpuInfo() {
+  const n = await nvidiaInfo();
+  if (n.available) return n;
+  const sys = sysfsGpus().filter((g) => g.vendor === 'amd');
+  const a = await amdInfo();
+  if (a.available || sys.length) {
+    const gpus = a.available ? a.gpus.map((g, i) => ({ ...g, suggestedGfx: sys[i]?.suggestedGfx || '' })) : sys;
+    const access = amdAccess();
+    return { available: true, vendor: 'amd', source: a.available ? 'rocm-smi' : 'kernel', gpus, access };
+  }
+  return {
     available: false,
-    note: 'No GPU tools found (nvidia-smi / rocm-smi). Install your GPU drivers, or pass the GPU through if this runs in a container.',
-  }))));
+    note: 'No GPU found. The engine checked nvidia-smi, rocm-smi, /dev/kfd and /sys/class/drm. If this app runs in a container, pass the GPU through; otherwise check the GPU driver is loaded.',
+  };
 }
 
 function amdInfo() {
   return new Promise((resolve) => {
-    execFile('rocm-smi', ['--showproductname', '--showmeminfo', 'vram', '--showuse', '--showtemp', '--json'], { timeout: 5000, windowsHide: true }, (err, out) => {
+    const bin = findTool('rocm-smi');
+    if (!bin) return resolve({ available: false });
+    execFile(bin, ['--showproductname', '--showmeminfo', 'vram', '--showuse', '--showtemp', '--json'], { timeout: 5000, windowsHide: true }, (err, out) => {
       if (err) return resolve({ available: false });
       try {
         const data = JSON.parse(out);
@@ -378,7 +489,9 @@ function amdInfo() {
 
 function nvidiaInfo() {
   return new Promise((resolve) => {
-    execFile('nvidia-smi', ['--query-gpu=name,memory.used,memory.total,utilization.gpu,temperature.gpu', '--format=csv,noheader,nounits'],
+    const bin = findTool('nvidia-smi');
+    if (!bin) return resolve({ available: false });
+    execFile(bin, ['--query-gpu=name,memory.used,memory.total,utilization.gpu,temperature.gpu', '--format=csv,noheader,nounits'],
       { timeout: 4000, windowsHide: true }, (err, out) => {
         if (err) return resolve({ available: false, note: 'nvidia-smi not found (no NVIDIA GPU or driver?)' });
         const gpus = out.trim().split('\n').filter(Boolean).map((l) => {
@@ -438,6 +551,7 @@ async function status() {
       hasApiKey: Boolean(state.env.ACESTEP_API_KEY),
     },
     gpu: await gpuInfo(),
+    user: (() => { try { return os.userInfo().username; } catch { return null; } })(),
     disk: await diskFree(),
   };
 }
@@ -458,6 +572,8 @@ const routes = {
     return { lines, last: logSeq };
   },
   'POST /install': async () => {
+    // Cancel any pending crash-restart so it can't fire in the middle of the install.
+    for (const p of Object.values(procs)) if (!p.child) { p.wanted = false; clearTimeout(p.restartTimer); p.restartTimer = null; if (p.status === 'crashed') p.status = 'stopped'; }
     const switching = isInstalled() && state.installedBackend !== effectiveBackend();
     if (switching && (procs.api.child || procs.ui.child)) throw httpError(409, 'Stop the model and web UI before reinstalling for a different GPU type');
     return runJob(switching ? `Reinstall for ${effectiveBackend().toUpperCase()}` : isInstalled() ? 'Update' : 'Install', installSteps());
@@ -485,6 +601,7 @@ const routes = {
     if (body.backend && ['auto', 'nvidia', 'amd', 'cpu'].includes(body.backend)) state.backend = body.backend;
     if (body.rocm) {
       if (body.rocm.gfx !== undefined) state.rocm.gfx = String(body.rocm.gfx).trim();
+      if (body.rocm.device !== undefined) state.rocm.device = String(body.rocm.device).trim();
       if (body.rocm.torchIndex) state.rocm.torchIndex = String(body.rocm.torchIndex).trim();
     }
     saveState();

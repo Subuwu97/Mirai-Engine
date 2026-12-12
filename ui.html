@@ -173,12 +173,16 @@
             </select>
           </label>
           <div class="f"><span class="small muted" style="font-weight:700">Detected</span><div id="backendLine" class="small" style="padding-top:8px">…</div></div>
-          <label class="f amd-only"><span>AMD GFX override (RDNA3)</span>
+          <label class="f amd-only"><span>Which AMD GPU runs the model</span>
+            <select name="rocm_device"><option value="">All (only if they're the same model)</option></select>
+          </label>
+          <label class="f amd-only"><span>AMD GFX override</span>
             <select name="rocm_gfx">
               <option value="">None (RDNA4 / supported cards)</option>
               <option value="11.0.0">11.0.0 · RX 7900 XT/XTX, RX 9070 XT</option>
               <option value="11.0.1">11.0.1 · RX 7800 XT, RX 7700 XT</option>
               <option value="11.0.2">11.0.2 · RX 7600</option>
+              <option value="10.3.0">10.3.0 · RX 6000 series (6700 XT, 6800 XT…)</option>
             </select>
           </label>
           <label class="f amd-only"><span>ROCm PyTorch index (Linux)</span><input name="rocm_torchIndex" placeholder="https://download.pytorch.org/whl/rocm6.0" /></label>
@@ -333,10 +337,11 @@
 
     // GPU
     if (st.gpu && st.gpu.available) {
-      setPill($('gpuPill'), 'ok', (st.gpu.vendor === 'amd' ? 'AMD · ' : 'NVIDIA · ') + st.gpu.gpus.length + ' found');
-      $('gpuBox').innerHTML = st.gpu.gpus.map((g) => {
-        const pct = (g.memUsedMB / g.memTotalMB) * 100;
-        return '<div><b>' + esc(g.name) + '</b></div>' +
+      const acc = st.gpu.access;
+      setPill($('gpuPill'), acc && !acc.ok ? 'warn' : 'ok', (st.gpu.vendor === 'amd' ? 'AMD · ' : 'NVIDIA · ') + st.gpu.gpus.length + ' found');
+      $('gpuBox').innerHTML = (acc && !acc.ok ? '<div class="note warn">' + esc(acc.reason) + '</div>' : '') + st.gpu.gpus.map((g) => {
+        const pct = g.memTotalMB ? (g.memUsedMB / g.memTotalMB) * 100 : 0;
+        return '<div><b>' + esc(g.name) + '</b>' + (g.suggestedGfx ? ' <span class="muted small">· GFX ' + g.suggestedGfx + '</span>' : '') + '</div>' +
           '<div class="meter"><div style="width:' + pct.toFixed(1) + '%"></div></div>' +
           '<div class="small muted">' + (g.memUsedMB / 1024).toFixed(1) + ' / ' + (g.memTotalMB / 1024).toFixed(1) + ' GB VRAM · ' + g.utilization + '% busy · ' + g.tempC + '°C</div>';
       }).join('<hr style="border:0;border-top:1px solid var(--line);width:100%">');
@@ -355,6 +360,7 @@
     $('backendNote').textContent = mismatch ? 'ACE-Step is installed for ' + NAMES[be.installedFor] + ' but the GPU type is now ' + NAMES[be.effective] + '. Click Reinstall to switch.' : '';
     const amdSel = (form.elements.backend.value || be.selected) === 'amd' || ((form.elements.backend.value || be.selected) === 'auto' && be.detected === 'amd');
     document.querySelectorAll('.amd-only').forEach((el) => show(el, amdSel));
+    if (cfgDirty) fillDevices();
 
     // Install
     setPill($('installPill'), st.installed ? 'ok' : 'bad', st.installed ? 'Installed' : 'Not installed');
@@ -401,7 +407,14 @@
   // ---------- config ----------
   const form = $('cfgForm');
   function ensureOption(sel, v) { if (v && ![...sel.options].some((o) => o.value === v)) sel.add(new Option(v, v)); }
+  function fillDevices() {
+    const sel = form.elements.rocm_device, gpus = (st.gpu && st.gpu.vendor === 'amd' && st.gpu.gpus) || [];
+    const want = ['<option value="">All (only if they\'re the same model)</option>'].concat(
+      gpus.map((g, i) => '<option value="' + (g.rocmIndex ?? i) + '">GPU ' + (g.rocmIndex ?? i) + ' · ' + esc(g.name) + (g.memTotalMB ? ' · ' + Math.round(g.memTotalMB / 1024) + ' GB' : '') + (g.suggestedGfx ? ' (GFX ' + g.suggestedGfx + ')' : '') + '</option>')).join('');
+    if (sel.dataset.sig !== want) { const v = sel.value; sel.innerHTML = want; sel.dataset.sig = want; sel.value = v; }
+  }
   function fillForm() {
+    fillDevices();
     const env = st.config.env;
     for (const el of form.elements) {
       if (!el.name) continue;
@@ -413,6 +426,10 @@
     }
   }
   form.elements.backend.addEventListener('change', () => st && render());
+  form.elements.rocm_device.addEventListener('change', (e) => {
+    const g = ((st.gpu && st.gpu.gpus) || []).find((x) => String(x.rocmIndex) === e.target.value);
+    if (g && g.suggestedGfx) form.elements.rocm_gfx.value = g.suggestedGfx;
+  });
   form.addEventListener('input', () => { cfgDirty = true; show($('cfgPill'), true); $('cfgSave').disabled = false; });
   form.onsubmit = async (e) => {
     e.preventDefault();
