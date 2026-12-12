@@ -10,7 +10,7 @@ import { spawn, execFile } from 'node:child_process';
 import { randomBytes, timingSafeEqual } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 
-const VERSION = '0.2.2';
+const VERSION = '0.2.3';
 const IS_WIN = process.platform === 'win32';
 // Hosting platforms (Hexaris, Docker panels…) hand the app its port in PORT — that has to win.
 const PORT = Number(process.env.PORT || process.env.ENGINE_PORT || 8010);
@@ -44,11 +44,14 @@ function loadState() {
     uiPort: s.uiPort ?? 7860,
     backend: s.backend ?? 'auto',          // auto | nvidia | amd | cpu
     installedBackend: s.installedBackend ?? null,
-    rocm: { gfx: '', device: '', torchIndex: 'https://download.pytorch.org/whl/rocm6.0', ...(s.rocm || {}) },
+    rocm: { gfx: '', device: '', torchIndex: '', ...(s.rocm || {}) },
     env: { ...DEFAULT_ENV, ...(s.env || {}) },
   };
 }
 const state = loadState();
+// v0.2.0 saved ROCm 6.0 as the default; it's far too old for current ACE-Step, so treat it as "auto".
+if (state.rocm.torchIndex === 'https://download.pytorch.org/whl/rocm6.0') state.rocm.torchIndex = '';
+const ROCM_INDEXES = ['rocm7.1', 'rocm7.0', 'rocm6.4', 'rocm6.3'].map((v) => `https://download.pytorch.org/whl/${v}`);
 // Engines from v0.1 installed with `uv sync` (NVIDIA/CPU path) before backends were tracked.
 if (!state.installedBackend && fs.existsSync(path.join(ACE_DIR, 'pyproject.toml')) && fs.existsSync(path.join(ACE_DIR, '.venv')) && state.backend !== 'amd') {
   state.installedBackend = 'nvidia';
@@ -225,10 +228,20 @@ function run(src, cmd, args, opts = {}) {
   return new Promise((resolve, reject) => {
     log('manager', `$ ${path.basename(cmd)} ${args.join(' ')}`);
     const p = spawn(cmd, args, { cwd: opts.cwd, env: { ...process.env, ...opts.env }, windowsHide: true, shell: opts.shell || false });
-    p.stdout.on('data', (d) => log(src, d));
-    p.stderr.on('data', (d) => log(src, d));
+    let tail = [];
+    const onData = (d) => {
+      log(src, d);
+      tail = tail.concat(String(d).split(/\r?\n/).map((l) => l.trim()).filter(Boolean)).slice(-6);
+    };
+    p.stdout.on('data', onData);
+    p.stderr.on('data', onData);
     p.on('error', reject);
-    p.on('close', (code) => (code === 0 ? resolve() : reject(new Error(`${path.basename(cmd)} exited with code ${code}`))));
+    p.on('close', (code) => {
+      if (code === 0) return resolve();
+      // Prefer uv/pip's own explanation (“error: …”, “× No solution found…”) over the bare exit code.
+      const why = tail.filter((l) => /error|no solution|because|not found|failed|unsatisf/i.test(l)).slice(-2).join(' · ') || tail.slice(-2).join(' · ');
+      reject(new Error(`${path.basename(cmd)} exited with code ${code}${why ? `: ${why.slice(0, 400)}` : ''}`));
+    });
   });
 }
 
@@ -269,7 +282,7 @@ async function runJob(name, steps) {
       log('manager', `✓ ${name} finished`);
     } catch (err) {
       job.status = 'failed';
-      job.error = err.message;
+      job.error = `${job.step}: ${err.message}`;
       log('manager', `✕ ${name} failed: ${err.message}`);
     } finally {
       job.endedAt = Date.now();
@@ -353,23 +366,46 @@ function pythonSteps(backend) {
       ['Recording install', async () => { autoPickAmd(); await done(); }],
     ];
   }
-  // Linux: ROCm PyTorch from the PyTorch index, then ACE-Step on top of it.
+  // Linux: ROCm PyTorch from the PyTorch index, then ACE-Step's ROCm requirements on top.
+  // (pyproject.toml pins a CUDA torch build on Linux, so we never let uv resolve it.)
   return [
     ['Checking AMD GPU access', async () => {
       const a = amdAccess();
       if (!a.ok) log('manager', `⚠ ${a.reason}`);
       autoPickAmd();
-      const g = sysfsGpus().filter((x) => x.vendor === 'amd');
+      const g = sysfsGpus().filter((x) => x.vendor === 'amd' && !x.integrated);
       log('manager', g.length ? `Found ${g.map((x) => `${x.name} (${x.memTotalMB ? (x.memTotalMB / 1024).toFixed(0) + ' GB' : '?'})`).join(', ')}` : 'No AMD GPU listed in /sys/class/drm');
     }],
-    ['Creating Python environment for ROCm', async () => {
+    ['Creating a fresh Python environment for ROCm', async () => {
+      // A venv left over from an NVIDIA install has CUDA PyTorch in it; start clean.
+      if (state.installedBackend !== 'amd') await fsp.rm(rocmVenvDir(), { recursive: true, force: true });
       await run('install', uv(), ['venv', '--python', '3.12', '--allow-existing', rocmVenvDir()], { cwd: ACE_DIR });
     }],
-    [`Installing ROCm PyTorch (${state.rocm.torchIndex})`, async () => {
-      await run('install', uv(), ['pip', 'install', '--python', py(), 'torch', 'torchvision', 'torchaudio', '--index-url', state.rocm.torchIndex], { cwd: ACE_DIR });
+    ['Installing ROCm PyTorch (a few GB)', async () => {
+      const candidates = state.rocm.torchIndex ? [state.rocm.torchIndex] : ROCM_INDEXES;
+      let lastErr;
+      for (const idx of candidates) {
+        try {
+          log('manager', `Trying ${idx}`);
+          await run('install', uv(), ['pip', 'install', '--python', py(), 'torch', 'torchvision', 'torchaudio', '--index-url', idx], { cwd: ACE_DIR });
+          log('manager', `✓ ROCm PyTorch installed from ${idx}`);
+          return;
+        } catch (e) { lastErr = e; log('manager', `No usable build at ${idx}, trying the next one`); }
+      }
+      throw lastErr;
     }],
-    ['Installing ACE-Step on top of ROCm PyTorch', async () => {
-      await run('install', uv(), ['pip', 'install', '--python', py(), '--no-sources', '-e', '.'], { cwd: ACE_DIR });
+    ['Installing ACE-Step\'s ROCm requirements', async () => {
+      const req = ['requirements-rocm-linux.txt', 'requirements-rocm.txt'].find((f) => fs.existsSync(path.join(ACE_DIR, f)));
+      if (req) {
+        await run('install', uv(), ['pip', 'install', '--python', py(), '-r', req], { cwd: ACE_DIR });
+      } else {
+        log('manager', 'No ROCm requirements file in this ACE-Step version, so installing its dependencies minus PyTorch');
+        await run('install', uv(), ['pip', 'install', '--python', py(), '--no-sources', '-e', '.', '--no-deps'], { cwd: ACE_DIR });
+      }
+      const nano = path.join(ACE_DIR, 'acestep', 'third_parts', 'nano-vllm');
+      if (fs.existsSync(nano)) await run('install', uv(), ['pip', 'install', '--python', py(), '--no-deps', '-e', nano], { cwd: ACE_DIR });
+      // Register ACE-Step itself without letting it pull CUDA PyTorch back in.
+      await run('install', uv(), ['pip', 'install', '--python', py(), '--no-sources', '--no-deps', '-e', '.'], { cwd: ACE_DIR });
     }],
     ['Checking that PyTorch sees the AMD GPU', async () => {
       await run('install', py(), ['-c', 'import torch; ok = torch.cuda.is_available(); print("ROCm/HIP:", torch.version.hip, "| GPU visible:", ok, "|", torch.cuda.get_device_name(0) if ok else "none"); import sys; sys.exit(0 if ok else 3)'], { cwd: ACE_DIR, env: rocmEnv() })
@@ -417,6 +453,9 @@ function processEnv(p) {
 
 function start(p, { fromJob = false } = {}) {
   if (!isInstalled()) throw httpError(400, 'ACE-Step is not installed yet — run Install first');
+  if (state.installedBackend !== effectiveBackend()) {
+    throw httpError(400, `ACE-Step is installed for ${state.installedBackend.toUpperCase()} but this machine needs ${effectiveBackend().toUpperCase()}. Click Reinstall first`);
+  }
   if (!fromJob && job?.status === 'running') throw httpError(409, `Wait for “${job.name}” to finish`);
   if (p.child) throw httpError(409, `${p.name} is already running`);
   const { cmd, args } = launchCommand(p);
@@ -645,7 +684,7 @@ const routes = {
     if (body.rocm) {
       if (body.rocm.gfx !== undefined) state.rocm.gfx = String(body.rocm.gfx).trim();
       if (body.rocm.device !== undefined) state.rocm.device = String(body.rocm.device).trim();
-      if (body.rocm.torchIndex) state.rocm.torchIndex = String(body.rocm.torchIndex).trim();
+      if (body.rocm.torchIndex !== undefined) state.rocm.torchIndex = String(body.rocm.torchIndex).trim();
     }
     saveState();
     await writeAceEnv();
@@ -690,7 +729,9 @@ server.listen(PORT, HOST, () => {
   console.log(`ACE-Step folder: ${ACE_DIR}`);
   console.log(`Engine token: ${state.token}   ← use this to unlock the dashboard (open this app's address) or in Mirai Music → Settings → Engine`);
   log('manager', `Mirai Engine ${VERSION} started (${process.platform})`);
-  if (state.autoStart && isInstalled()) {
+  if (state.autoStart && isInstalled() && state.installedBackend !== effectiveBackend()) {
+    log('manager', `Not auto-starting: ACE-Step is installed for ${state.installedBackend} but this machine needs ${effectiveBackend()}. Use Reinstall.`);
+  } else if (state.autoStart && isInstalled()) {
     try { start(procs.api); } catch (e) { log('manager', `Auto-start failed: ${e.message}`); }
   }
 });

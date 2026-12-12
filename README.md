@@ -40,8 +40,8 @@ Open `http://<this-machine>:8010` (or the address Hexaris gives the app) and pas
 The engine detects AMD cards (`rocm-smi`), or you can pick **GPU type → AMD Radeon (ROCm)** in the dashboard. ACE-Step's normal `uv run` installs CUDA PyTorch and would overwrite ROCm, so for AMD the engine instead:
 
 1. creates a Python 3.12 environment (`.venv` on Linux, `venv_rocm` on Windows),
-2. installs ROCm PyTorch (Linux: from the PyTorch ROCm index; Windows: ACE-Step's `requirements-rocm.txt`),
-3. installs ACE-Step on top with `--no-sources`,
+2. installs ROCm PyTorch (Linux: the newest build that installs, trying rocm7.1, then 7.0, 6.4 and 6.3, or the index you set; Windows: ACE-Step's `requirements-rocm.txt`),
+3. installs ACE-Step's ROCm requirements (`requirements-rocm-linux.txt`), then ACE-Step itself with `--no-deps`. ACE-Step's `pyproject.toml` pins a CUDA PyTorch build on Linux, so the engine never lets uv resolve it,
 4. checks that PyTorch can see the GPU,
 5. runs `python acestep/api_server.py` with `ACESTEP_LM_BACKEND=pt` and `MIOPEN_FIND_MODE=FAST`.
 
