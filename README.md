@@ -23,7 +23,7 @@ Engine token: xxxxxxxxxxxx   ← paste this into Mirai Music → Settings → En
 
 The token is saved in `engine-data/state.json`. Set `ENGINE_TOKEN` to choose your own.
 
-**On Hexaris:** deploy this folder as a Node app with start command `node server.js`. Keep `engine-data/` on persistent storage, because that's where ACE-Step and its models are installed. Or set `ACE_DIR` to a folder on your big drive, e.g. `/mnt/Fukuoka/ACE-Step-1.5`.
+**On Hexaris:** deploy this repo as a Node app with start command `node server.js`. It uses the port Hexaris assigns (`PORT`). In Mirai Music, enter the address Hexaris gives the app, not `:8010`. Keep `engine-data/` on persistent storage, because that's where ACE-Step and its models are installed. Or set `ACE_DIR` to a folder on your big drive, e.g. `/mnt/Fukuoka/ACE-Step-1.5`.
 
 ## What it does
 
@@ -39,7 +39,7 @@ The token is saved in `engine-data/state.json`. Set `ENGINE_TOKEN` to choose you
 
 | Variable | Default | |
 |---|---|---|
-| `ENGINE_PORT` | `8010` | engine API port |
+| `PORT` / `ENGINE_PORT` | `8010` | engine port (`PORT`, if your host sets it, wins) |
 | `ENGINE_HOST` | `0.0.0.0` | listen address |
 | `ENGINE_DATA` | `./engine-data` | state + default ACE-Step location |
 | `ENGINE_TOKEN` | auto | bearer token the app uses |

@@ -11,7 +11,8 @@ import { randomBytes, timingSafeEqual } from 'node:crypto';
 
 const VERSION = '0.1.0';
 const IS_WIN = process.platform === 'win32';
-const PORT = Number(process.env.ENGINE_PORT || 8010);
+// Hosting platforms (Hexaris, Docker panels…) hand the app its port in PORT — that has to win.
+const PORT = Number(process.env.PORT || process.env.ENGINE_PORT || 8010);
 const HOST = process.env.ENGINE_HOST || '0.0.0.0';
 const DATA = path.resolve(process.env.ENGINE_DATA || './engine-data');
 const REPO = process.env.ACE_REPO || 'https://github.com/ACE-Step/ACE-Step-1.5.git';
@@ -386,7 +387,17 @@ const server = http.createServer(async (req, res) => {
   };
   if (req.method === 'OPTIONS') return send(204, {});
   if (url.pathname === '/health') return send(200, { ok: true, name: 'mirai-engine', version: VERSION });
-  if (url.pathname === '/') return send(200, { name: 'Mirai Engine', version: VERSION, hint: 'Connect from Mirai Music → Settings → Engine' });
+  if (url.pathname === '/' && req.method === 'GET') {
+    // Friendly page for when it's opened in a browser (never shows the token).
+    res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+    return res.end(`<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width"><title>Mirai Engine</title>
+<body style="font-family:system-ui;background:#120d1f;color:#f4eefe;display:grid;place-items:center;min-height:100vh;margin:0">
+<div style="background:#221a3b;border:1px solid #3a2d5e;border-radius:16px;padding:28px 32px;max-width:520px">
+<h2 style="margin-top:0">🖥 Mirai Engine ${VERSION} is running</h2>
+<p>Host: <b>${os.hostname()}</b> · port ${PORT}<br>ACE-Step: <b>${isInstalled() ? 'installed' : 'not installed yet'}</b> · model: <b>${procs.api.status}</b></p>
+<p style="color:#a99bc9">Open <b>Mirai Music → ⚙ Settings → Engine (GPU)</b>, enter this page's address and the <b>Engine token</b> from this app's log.</p>
+</div></body>`);
+  }
   if (!authorized(req)) return send(401, { error: 'Wrong or missing engine token' });
   const handler = routes[`${req.method} ${url.pathname}`];
   if (!handler) return send(404, { error: 'Not found' });
