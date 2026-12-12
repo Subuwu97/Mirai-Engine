@@ -53,6 +53,8 @@ The engine detects AMD cards (`rocm-smi`), or you can pick **GPU type → AMD Ra
 
 Built-in Ryzen graphics are ignored, and the model is pinned to the discrete card using ROCm's own GPU order.
 
+**"Operation not permitted" during install?** Some NAS datasets (e.g. TrueNAS/HexOS shares with restricted ACLs) refuse `chmod`, which breaks Python package builds. The engine avoids builds on AMD (ACE-Step and nano-vllm load from source through `PYTHONPATH`) and retries uv with its cache in the system temp folder. If it still happens, point `ACE_DIR` at a dataset with ACL mode *passthrough* or a plain POSIX dataset.
+
 **Several AMD cards?** One GFX override applies to every visible card, so the engine pins the model to one card (`HIP_VISIBLE_DEVICES`), the biggest by default. You can choose another under *Which AMD GPU runs the model*.
 
 **GFX override** (picked automatically for known cards): RDNA3 cards need it: `11.0.0` for RX 7900 XT/XTX and RX 9070 XT, `11.0.1` for RX 7800/7700 XT, `11.0.2` for RX 7600, and RX 6000 cards (e.g. 6700 XT) commonly use `10.3.0`. You can change it in Model settings. ROCm drivers must already work on the machine (`rocm-smi` should list the card). Windows ROCm needs Python 3.12, which the engine fetches through uv. The Windows ROCm route is less tested than Linux.

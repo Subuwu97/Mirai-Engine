@@ -10,7 +10,7 @@ import { spawn, execFile } from 'node:child_process';
 import { randomBytes, timingSafeEqual } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 
-const VERSION = '0.2.3';
+const VERSION = '0.2.4';
 const IS_WIN = process.platform === 'win32';
 // Hosting platforms (Hexaris, Docker panels…) hand the app its port in PORT — that has to win.
 const PORT = Number(process.env.PORT || process.env.ENGINE_PORT || 8010);
@@ -317,6 +317,18 @@ function installSteps() {
   ];
 }
 
+/** Run uv; on "Operation not permitted" (e.g. a ZFS dataset with restricted ACLs) retry with cache/temp on local disk. */
+async function runUv(args, opts = {}) {
+  try {
+    await run('install', findUv(), args, opts);
+  } catch (err) {
+    if (!/operation not permitted|errno 1\]/i.test(err.message)) throw err;
+    const tmp = path.join(os.tmpdir(), 'mirai-engine-uv');
+    log('manager', `⚠ The storage refused a permission change. Retrying with uv's build cache in ${tmp}`);
+    await run('install', findUv(), args, { ...opts, env: { ...(opts.env || {}), UV_CACHE_DIR: tmp, TMPDIR: os.tmpdir() } });
+  }
+}
+
 function autoPickAmd() {
   const all = sysfsGpus().filter((x) => x.vendor === 'amd');
   const amd = all.filter((x) => !x.integrated);
@@ -387,7 +399,7 @@ function pythonSteps(backend) {
       for (const idx of candidates) {
         try {
           log('manager', `Trying ${idx}`);
-          await run('install', uv(), ['pip', 'install', '--python', py(), 'torch', 'torchvision', 'torchaudio', '--index-url', idx], { cwd: ACE_DIR });
+          await runUv(['pip', 'install', '--python', py(), 'torch', 'torchvision', 'torchaudio', '--index-url', idx], { cwd: ACE_DIR });
           log('manager', `✓ ROCm PyTorch installed from ${idx}`);
           return;
         } catch (e) { lastErr = e; log('manager', `No usable build at ${idx}, trying the next one`); }
@@ -396,16 +408,21 @@ function pythonSteps(backend) {
     }],
     ['Installing ACE-Step\'s ROCm requirements', async () => {
       const req = ['requirements-rocm-linux.txt', 'requirements-rocm.txt'].find((f) => fs.existsSync(path.join(ACE_DIR, f)));
-      if (req) {
-        await run('install', uv(), ['pip', 'install', '--python', py(), '-r', req], { cwd: ACE_DIR });
-      } else {
-        log('manager', 'No ROCm requirements file in this ACE-Step version, so installing its dependencies minus PyTorch');
-        await run('install', uv(), ['pip', 'install', '--python', py(), '--no-sources', '-e', '.', '--no-deps'], { cwd: ACE_DIR });
-      }
-      const nano = path.join(ACE_DIR, 'acestep', 'third_parts', 'nano-vllm');
-      if (fs.existsSync(nano)) await run('install', uv(), ['pip', 'install', '--python', py(), '--no-deps', '-e', nano], { cwd: ACE_DIR });
-      // Register ACE-Step itself without letting it pull CUDA PyTorch back in.
-      await run('install', uv(), ['pip', 'install', '--python', py(), '--no-sources', '--no-deps', '-e', '.'], { cwd: ACE_DIR });
+      if (!req) throw new Error('This ACE-Step version has no ROCm requirements file. Click Update to get a newer ACE-Step');
+      // Leave out local "-e ./folder" entries: they need a build step, and we load them from source instead.
+      const lines = (await fsp.readFile(path.join(ACE_DIR, req), 'utf8')).split(/\r?\n/);
+      const keep = lines.filter((l) => {
+        const t = l.trim();
+        return !(/^(-e|--editable)\s/.test(t) || /^(\.|\/|file:)/.test(t) || /^(torch|torchvision|torchaudio)\b/i.test(t));
+      });
+      const skipped = lines.length - keep.length;
+      const filtered = path.join(DATA, 'rocm-requirements.txt');
+      await fsp.writeFile(filtered, keep.join('\n'));
+      if (skipped) log('manager', `Skipping ${skipped} line(s) from ${req} (PyTorch and local packages are handled separately)`);
+      await runUv(['pip', 'install', '--python', py(), '-r', filtered], { cwd: ACE_DIR });
+    }],
+    ['Checking ACE-Step imports', async () => {
+      await run('install', py(), ['-c', 'import acestep; print("ACE-Step package OK:", acestep.__file__)'], { cwd: ACE_DIR, env: rocmEnv() });
     }],
     ['Checking that PyTorch sees the AMD GPU', async () => {
       await run('install', py(), ['-c', 'import torch; ok = torch.cuda.is_available(); print("ROCm/HIP:", torch.version.hip, "| GPU visible:", ok, "|", torch.cuda.get_device_name(0) if ok else "none"); import sys; sys.exit(0 if ok else 3)'], { cwd: ACE_DIR, env: rocmEnv() })
@@ -417,6 +434,9 @@ function pythonSteps(backend) {
 
 function rocmEnv() {
   const env = { ACESTEP_LM_BACKEND: 'pt', MIOPEN_FIND_MODE: 'FAST' };
+  // ACE-Step and its bundled nano-vllm are loaded straight from source (no build step needed).
+  const paths = [ACE_DIR, path.join(ACE_DIR, 'acestep', 'third_parts', 'nano-vllm')].filter((p) => fs.existsSync(p));
+  env.PYTHONPATH = [...paths, process.env.PYTHONPATH].filter(Boolean).join(path.delimiter);
   if (state.rocm.gfx) env.HSA_OVERRIDE_GFX_VERSION = state.rocm.gfx;
   if (state.rocm.device !== '') env.HIP_VISIBLE_DEVICES = state.rocm.device;
   return env;
