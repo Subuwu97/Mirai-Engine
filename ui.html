@@ -138,6 +138,7 @@
       <div class="card">
         <div class="head"><h3>📦 ACE-Step</h3><span id="installPill" class="pill">…</span></div>
         <div class="small muted" id="toolsLine"></div>
+        <div id="backendNote" class="note warn hidden"></div>
         <div id="jobBox" class="note info hidden"></div>
         <div class="row">
           <button class="btn primary" id="installBtn">⤓ Install ACE-Step</button>
@@ -163,6 +164,24 @@
       <form class="card" id="cfgForm">
         <div class="head"><h3>⚙ Model settings</h3><span id="cfgPill" class="pill hidden warn">unsaved</span></div>
         <div class="form">
+          <label class="f"><span>GPU type</span>
+            <select name="backend">
+              <option value="auto">Auto-detect</option>
+              <option value="nvidia">NVIDIA (CUDA)</option>
+              <option value="amd">AMD Radeon (ROCm)</option>
+              <option value="cpu">No GPU (CPU, very slow)</option>
+            </select>
+          </label>
+          <div class="f"><span class="small muted" style="font-weight:700">Detected</span><div id="backendLine" class="small" style="padding-top:8px">…</div></div>
+          <label class="f amd-only"><span>AMD GFX override (RDNA3)</span>
+            <select name="rocm_gfx">
+              <option value="">None (RDNA4 / supported cards)</option>
+              <option value="11.0.0">11.0.0 · RX 7900 XT/XTX, RX 9070 XT</option>
+              <option value="11.0.1">11.0.1 · RX 7800 XT, RX 7700 XT</option>
+              <option value="11.0.2">11.0.2 · RX 7600</option>
+            </select>
+          </label>
+          <label class="f amd-only"><span>ROCm PyTorch index (Linux)</span><input name="rocm_torchIndex" placeholder="https://download.pytorch.org/whl/rocm6.0" /></label>
           <label class="f"><span>Audio model (DiT)</span>
             <select name="ACESTEP_CONFIG_PATH">
               <option value="acestep-v15-turbo">acestep-v15-turbo · fastest · small GPUs</option>
@@ -314,7 +333,7 @@
 
     // GPU
     if (st.gpu && st.gpu.available) {
-      setPill($('gpuPill'), 'ok', st.gpu.gpus.length + ' found');
+      setPill($('gpuPill'), 'ok', (st.gpu.vendor === 'amd' ? 'AMD · ' : 'NVIDIA · ') + st.gpu.gpus.length + ' found');
       $('gpuBox').innerHTML = st.gpu.gpus.map((g) => {
         const pct = (g.memUsedMB / g.memTotalMB) * 100;
         return '<div><b>' + esc(g.name) + '</b></div>' +
@@ -324,14 +343,25 @@
     } else {
       setPill($('gpuPill'), 'warn', 'not detected');
       $('gpuBox').innerHTML = '<div class="note warn">' + esc((st.gpu && st.gpu.note) || 'No GPU info') +
-        '<br>The model needs an NVIDIA GPU with drivers installed on this machine. If this app runs in a container, it needs GPU access passed through.</div>';
+        '<br>The model needs an NVIDIA (CUDA) or AMD (ROCm) GPU with drivers installed on this machine. If this app runs in a container, it needs GPU access passed through.</div>';
     }
+
+    // Backend
+    const be = st.backend, NAMES = { nvidia: 'NVIDIA', amd: 'AMD ROCm', cpu: 'CPU' };
+    $('backendLine').innerHTML = 'Found: <b>' + NAMES[be.detected] + '</b> · using <b>' + NAMES[be.effective] + '</b>' +
+      (be.installedFor ? ' · installed for <b>' + NAMES[be.installedFor] + '</b>' : '');
+    const mismatch = be.installedFor && be.installedFor !== be.effective;
+    show($('backendNote'), mismatch);
+    $('backendNote').textContent = mismatch ? 'ACE-Step is installed for ' + NAMES[be.installedFor] + ' but the GPU type is now ' + NAMES[be.effective] + '. Click Reinstall to switch.' : '';
+    const amdSel = (form.elements.backend.value || be.selected) === 'amd' || ((form.elements.backend.value || be.selected) === 'auto' && be.detected === 'amd');
+    document.querySelectorAll('.amd-only').forEach((el) => show(el, amdSel));
 
     // Install
     setPill($('installPill'), st.installed ? 'ok' : 'bad', st.installed ? 'Installed' : 'Not installed');
     $('toolsLine').innerHTML = 'git ' + (st.tools.git ? '✓' : '<span style="color:var(--red)">✕ missing</span>') +
       ' · uv ' + (st.tools.uv ? '✓' : '<span class="muted">will be installed</span>') + '<br><span class="muted">' + esc(st.aceDir) + '</span>';
-    show($('installBtn'), !st.installed); show($('updateBtn'), st.installed);
+    show($('installBtn'), !st.installed || mismatch); show($('updateBtn'), st.installed && !mismatch);
+    $('installBtn').textContent = mismatch ? '⤓ Reinstall for ' + NAMES[be.effective] : '⤓ Install ACE-Step';
     $('installBtn').disabled = jobRunning; $('updateBtn').disabled = jobRunning;
     if (job) {
       show($('jobBox'), true);
@@ -375,17 +405,22 @@
     const env = st.config.env;
     for (const el of form.elements) {
       if (!el.name) continue;
+      if (el.name === 'backend') { el.value = st.config.backend || 'auto'; continue; }
+      if (el.name.startsWith('rocm_')) { el.value = (st.config.rocm || {})[el.name.slice(5)] || ''; continue; }
       if (el.type === 'checkbox') el.checked = !!st.config[el.name];
       else if (el.name === 'ACESTEP_API_KEY') { el.value = ''; el.placeholder = st.config.hasApiKey ? '•••••• (saved, leave blank to keep)' : 'none'; }
       else { if (el.tagName === 'SELECT') ensureOption(el, env[el.name]); el.value = env[el.name] ?? ''; }
     }
   }
+  form.elements.backend.addEventListener('change', () => st && render());
   form.addEventListener('input', () => { cfgDirty = true; show($('cfgPill'), true); $('cfgSave').disabled = false; });
   form.onsubmit = async (e) => {
     e.preventDefault();
-    const env = {}, body = { env };
+    const env = {}, body = { env, rocm: {} };
     for (const el of form.elements) {
       if (!el.name) continue;
+      if (el.name === 'backend') { body.backend = el.value; continue; }
+      if (el.name.startsWith('rocm_')) { body.rocm[el.name.slice(5)] = el.value; continue; }
       if (el.type === 'checkbox') body[el.name] = el.checked;
       else if (el.name === 'ACESTEP_API_KEY') { if (el.value) env[el.name] = el.value; }
       else env[el.name] = el.value;
@@ -396,6 +431,7 @@
       cfgDirty = false; show($('cfgPill'), false);
       show($('cfgRestartNote'), r.restartNeeded); show($('cfgRestartBtn'), r.restartNeeded);
       toast(r.restartNeeded ? 'Saved. Restart the model to apply.' : 'Saved ✓');
+      // GPU type changes need a reinstall; the ACE-Step card will offer it.
       refresh();
     } catch (err) { toast('⚠ ' + err.message); $('cfgSave').disabled = false; }
   };

@@ -10,7 +10,7 @@ import { spawn, execFile } from 'node:child_process';
 import { randomBytes, timingSafeEqual } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 
-const VERSION = '0.1.0';
+const VERSION = '0.2.0';
 const IS_WIN = process.platform === 'win32';
 // Hosting platforms (Hexaris, Docker panels…) hand the app its port in PORT — that has to win.
 const PORT = Number(process.env.PORT || process.env.ENGINE_PORT || 8010);
@@ -42,10 +42,17 @@ function loadState() {
     autoStart: s.autoStart ?? true,
     autoRestart: s.autoRestart ?? true,
     uiPort: s.uiPort ?? 7860,
+    backend: s.backend ?? 'auto',          // auto | nvidia | amd | cpu
+    installedBackend: s.installedBackend ?? null,
+    rocm: { gfx: '', torchIndex: 'https://download.pytorch.org/whl/rocm6.0', ...(s.rocm || {}) },
     env: { ...DEFAULT_ENV, ...(s.env || {}) },
   };
 }
 const state = loadState();
+// Engines from v0.1 installed with `uv sync` (NVIDIA/CPU path) before backends were tracked.
+if (!state.installedBackend && fs.existsSync(path.join(ACE_DIR, 'pyproject.toml')) && fs.existsSync(path.join(ACE_DIR, '.venv')) && state.backend !== 'amd') {
+  state.installedBackend = 'nvidia';
+}
 function saveState() {
   const { token, ...rest } = state;
   // Don't persist a token that came from the environment.
@@ -89,8 +96,20 @@ function findUv() {
   ].find((p) => fs.existsSync(p)) || null;
 }
 const findGit = () => process.env.GIT_PATH || which('git');
-const isInstalled = () => fs.existsSync(path.join(ACE_DIR, 'pyproject.toml'));
-const hasVenv = () => fs.existsSync(path.join(ACE_DIR, '.venv'));
+// GPU backend. NVIDIA and CPU use ACE-Step's normal `uv sync` / `uv run` route.
+// AMD needs ROCm PyTorch in its own venv, because `uv run` would reinstall CUDA PyTorch over it.
+function detectBackend() {
+  if (which('nvidia-smi')) return 'nvidia';
+  if (which('rocm-smi') || which('amd-smi') || fs.existsSync('/opt/rocm')) return 'amd';
+  return 'cpu';
+}
+const effectiveBackend = () => (state.backend === 'auto' ? detectBackend() : state.backend);
+const rocmVenvDir = () => path.join(ACE_DIR, IS_WIN ? 'venv_rocm' : '.venv');
+const rocmPython = () => path.join(rocmVenvDir(), IS_WIN ? 'Scripts/python.exe' : 'bin/python');
+const hasSource = () => fs.existsSync(path.join(ACE_DIR, 'pyproject.toml'));
+const isInstalled = () => hasSource() && Boolean(state.installedBackend) &&
+  (state.installedBackend !== 'amd' || fs.existsSync(rocmPython()));
+const hasVenv = () => fs.existsSync(path.join(ACE_DIR, '.venv')) || fs.existsSync(path.join(ACE_DIR, 'venv_rocm'));
 
 function run(src, cmd, args, opts = {}) {
   return new Promise((resolve, reject) => {
@@ -166,15 +185,64 @@ function installSteps() {
       if (!findGit()) throw new Error(IS_WIN ? 'git is not installed (winget install Git.Git)' : 'git is not installed (sudo apt install git)');
     }],
     ['Checking uv', ensureUv],
-    [isInstalled() ? 'Updating ACE-Step source' : 'Downloading ACE-Step source', async () => {
-      if (isInstalled()) await run('install', findGit(), ['pull', '--ff-only'], { cwd: ACE_DIR });
+    [hasSource() ? 'Updating ACE-Step source' : 'Downloading ACE-Step source', async () => {
+      if (hasSource()) await run('install', findGit(), ['pull', '--ff-only'], { cwd: ACE_DIR });
       else await run('install', findGit(), ['clone', '--depth', '1', REPO, ACE_DIR]);
     }],
-    ['Installing Python packages (uv sync — this downloads a few GB the first time)', async () => {
-      await run('install', findUv(), ['sync'], { cwd: ACE_DIR });
-    }],
+    ...pythonSteps(effectiveBackend()),
     ['Writing ACE-Step settings', writeAceEnv],
   ];
+}
+
+function pythonSteps(backend) {
+  const done = async () => { state.installedBackend = backend; saveState(); };
+  if (backend !== 'amd') {
+    return [
+      [`Installing Python packages for ${backend === 'cpu' ? 'CPU' : 'NVIDIA'} (uv sync, a few GB the first time)`, async () => {
+        await run('install', findUv(), ['sync'], { cwd: ACE_DIR });
+      }],
+      ['Recording install', done],
+    ];
+  }
+  const uv = () => findUv();
+  const py = () => rocmPython();
+  if (IS_WIN) {
+    // ACE-Step's Windows ROCm route: Python 3.12 venv + requirements-rocm.txt (AMD's wheels).
+    return [
+      ['Creating Python 3.12 environment for ROCm', async () => {
+        await run('install', uv(), ['venv', '--python', '3.12', '--allow-existing', rocmVenvDir()], { cwd: ACE_DIR });
+      }],
+      ['Installing ROCm PyTorch + ACE-Step (requirements-rocm.txt)', async () => {
+        if (!fs.existsSync(path.join(ACE_DIR, 'requirements-rocm.txt'))) throw new Error('requirements-rocm.txt not found in ACE-Step. Update ACE-Step first');
+        await run('install', uv(), ['pip', 'install', '--python', py(), '-r', 'requirements-rocm.txt'], { cwd: ACE_DIR });
+        await run('install', uv(), ['pip', 'install', '--python', py(), '--no-sources', '-e', '.'], { cwd: ACE_DIR });
+      }],
+      ['Recording install', done],
+    ];
+  }
+  // Linux: ROCm PyTorch from the PyTorch index, then ACE-Step on top of it.
+  return [
+    ['Creating Python environment for ROCm', async () => {
+      await run('install', uv(), ['venv', '--python', '3.12', '--allow-existing', rocmVenvDir()], { cwd: ACE_DIR });
+    }],
+    [`Installing ROCm PyTorch (${state.rocm.torchIndex})`, async () => {
+      await run('install', uv(), ['pip', 'install', '--python', py(), 'torch', 'torchvision', 'torchaudio', '--index-url', state.rocm.torchIndex], { cwd: ACE_DIR });
+    }],
+    ['Installing ACE-Step on top of ROCm PyTorch', async () => {
+      await run('install', uv(), ['pip', 'install', '--python', py(), '--no-sources', '-e', '.'], { cwd: ACE_DIR });
+    }],
+    ['Checking that PyTorch sees the AMD GPU', async () => {
+      await run('install', py(), ['-c', 'import torch; ok = torch.cuda.is_available(); print("ROCm/HIP:", torch.version.hip, "| GPU visible:", ok, "|", torch.cuda.get_device_name(0) if ok else "none"); import sys; sys.exit(0 if ok else 3)'], { cwd: ACE_DIR, env: rocmEnv() })
+        .catch(() => log('manager', '⚠ PyTorch can\'t see the GPU yet. Check that ROCm drivers work (rocm-smi) and try setting the GFX override for RDNA3 cards.'));
+    }],
+    ['Recording install', done],
+  ];
+}
+
+function rocmEnv() {
+  const env = { ACESTEP_LM_BACKEND: 'pt', MIOPEN_FIND_MODE: 'FAST' };
+  if (state.rocm.gfx) env.HSA_OVERRIDE_GFX_VERSION = state.rocm.gfx;
+  return env;
 }
 
 // ---------------------------------------------------------------------------
@@ -186,8 +254,17 @@ const procs = {
 };
 const portOf = (p) => (p.name === 'api' ? Number(state.env.ACESTEP_API_PORT || 8001) : state.uiPort);
 
+function launchCommand(p) {
+  if (state.installedBackend === 'amd') {
+    // Never `uv run` here: it would swap ROCm PyTorch for CUDA PyTorch.
+    const args = p.name === 'api' ? ['acestep/api_server.py'] : ['-m', 'acestep.acestep_v15_pipeline', '--port', String(state.uiPort)];
+    return { cmd: rocmPython(), args };
+  }
+  return { cmd: findUv(), args: p.args };
+}
+
 function processEnv(p) {
-  const env = { ...process.env };
+  const env = { ...process.env, ...(state.installedBackend === 'amd' ? rocmEnv() : {}) };
   for (const [k, v] of Object.entries(state.env)) if (v !== '') env[k] = v; else delete env[k];
   if (p.name === 'ui') {
     env.GRADIO_SERVER_NAME = '0.0.0.0';
@@ -201,14 +278,14 @@ function start(p, { fromJob = false } = {}) {
   if (!isInstalled()) throw httpError(400, 'ACE-Step is not installed yet — run Install first');
   if (!fromJob && job?.status === 'running') throw httpError(409, `Wait for “${job.name}” to finish`);
   if (p.child) throw httpError(409, `${p.name} is already running`);
-  const uv = findUv();
-  if (!uv) throw httpError(400, 'uv not found — run Install first');
+  const { cmd, args } = launchCommand(p);
+  if (!cmd || !fs.existsSync(cmd) && !which(cmd)) throw httpError(400, 'Python environment not found. Run Install first');
   p.wanted = true;
   p.status = 'starting';
   p.startedAt = Date.now();
   p.lastError = null;
   log('manager', `Starting ${p.name === 'api' ? 'ACE-Step API' : 'ACE-Step web UI'} on port ${portOf(p)}…`);
-  const child = spawn(uv, p.args, { cwd: ACE_DIR, env: processEnv(p), detached: !IS_WIN, windowsHide: true });
+  const child = spawn(cmd, args, { cwd: ACE_DIR, env: processEnv(p), detached: !IS_WIN, windowsHide: true });
   p.child = child;
   p.pid = child.pid;
   child.stdout.on('data', (d) => log(p.name, d));
@@ -271,15 +348,44 @@ function stop(p) {
 // GPU info
 // ---------------------------------------------------------------------------
 function gpuInfo() {
+  return nvidiaInfo().then((n) => (n.available ? n : amdInfo().then((a) => (a.available ? a : {
+    available: false,
+    note: 'No GPU tools found (nvidia-smi / rocm-smi). Install your GPU drivers, or pass the GPU through if this runs in a container.',
+  }))));
+}
+
+function amdInfo() {
+  return new Promise((resolve) => {
+    execFile('rocm-smi', ['--showproductname', '--showmeminfo', 'vram', '--showuse', '--showtemp', '--json'], { timeout: 5000, windowsHide: true }, (err, out) => {
+      if (err) return resolve({ available: false });
+      try {
+        const data = JSON.parse(out);
+        const num = (o, re) => { const k = Object.keys(o).find((x) => re.test(x)); return k ? Number.parseFloat(o[k]) : NaN; };
+        const str = (o, re) => { const k = Object.keys(o).find((x) => re.test(x)); return k ? String(o[k]) : ''; };
+        const gpus = Object.entries(data).filter(([k]) => /^card/i.test(k)).map(([, c]) => ({
+          name: str(c, /card series|product name|card model/i) || 'AMD GPU',
+          memUsedMB: Math.round(num(c, /vram total used/i) / 1048576),
+          memTotalMB: Math.round(num(c, /vram total memory/i) / 1048576),
+          utilization: num(c, /gpu use/i) || 0,
+          tempC: num(c, /temperature.*(edge|junction)/i) || 0,
+          vendor: 'amd',
+        }));
+        resolve(gpus.length ? { available: true, vendor: 'amd', gpus } : { available: false });
+      } catch { resolve({ available: false }); }
+    });
+  });
+}
+
+function nvidiaInfo() {
   return new Promise((resolve) => {
     execFile('nvidia-smi', ['--query-gpu=name,memory.used,memory.total,utilization.gpu,temperature.gpu', '--format=csv,noheader,nounits'],
       { timeout: 4000, windowsHide: true }, (err, out) => {
         if (err) return resolve({ available: false, note: 'nvidia-smi not found (no NVIDIA GPU or driver?)' });
         const gpus = out.trim().split('\n').filter(Boolean).map((l) => {
           const [name, used, total, util, temp] = l.split(',').map((x) => x.trim());
-          return { name, memUsedMB: +used, memTotalMB: +total, utilization: +util, tempC: +temp };
+          return { name, memUsedMB: +used, memTotalMB: +total, utilization: +util, tempC: +temp, vendor: 'nvidia' };
         });
-        resolve({ available: true, gpus });
+        resolve({ available: true, vendor: 'nvidia', gpus });
       });
   });
 }
@@ -315,6 +421,8 @@ async function status() {
     aceDir: ACE_DIR,
     repo: REPO,
     installed: isInstalled(),
+    sourcePresent: hasSource(),
+    backend: { selected: state.backend, detected: detectBackend(), effective: effectiveBackend(), installedFor: state.installedBackend },
     venv: hasVenv(),
     tools: { uv: findUv(), git: findGit() },
     job,
@@ -324,6 +432,8 @@ async function status() {
       autoStart: state.autoStart,
       autoRestart: state.autoRestart,
       uiPort: state.uiPort,
+      backend: state.backend,
+      rocm: state.rocm,
       env: { ...state.env, ACESTEP_API_KEY: state.env.ACESTEP_API_KEY ? '••••••' : '' },
       hasApiKey: Boolean(state.env.ACESTEP_API_KEY),
     },
@@ -347,9 +457,13 @@ const routes = {
     const lines = logs.filter((l) => l.n > after && (!src || l.src === src)).slice(-1000);
     return { lines, last: logSeq };
   },
-  'POST /install': async () => runJob(isInstalled() ? 'Update' : 'Install', installSteps()),
+  'POST /install': async () => {
+    const switching = isInstalled() && state.installedBackend !== effectiveBackend();
+    if (switching && (procs.api.child || procs.ui.child)) throw httpError(409, 'Stop the model and web UI before reinstalling for a different GPU type');
+    return runJob(switching ? `Reinstall for ${effectiveBackend().toUpperCase()}` : isInstalled() ? 'Update' : 'Install', installSteps());
+  },
   'POST /update': async () => {
-    if (!isInstalled()) throw httpError(400, 'Not installed yet');
+    if (!hasSource()) throw httpError(400, 'Not installed yet');
     const wasRunning = Boolean(procs.api.child);
     if (wasRunning) await stop(procs.api);
     const steps = installSteps();
@@ -368,6 +482,11 @@ const routes = {
     if (body.autoStart !== undefined) state.autoStart = Boolean(body.autoStart);
     if (body.autoRestart !== undefined) state.autoRestart = Boolean(body.autoRestart);
     if (body.uiPort) state.uiPort = Number(body.uiPort);
+    if (body.backend && ['auto', 'nvidia', 'amd', 'cpu'].includes(body.backend)) state.backend = body.backend;
+    if (body.rocm) {
+      if (body.rocm.gfx !== undefined) state.rocm.gfx = String(body.rocm.gfx).trim();
+      if (body.rocm.torchIndex) state.rocm.torchIndex = String(body.rocm.torchIndex).trim();
+    }
     saveState();
     await writeAceEnv();
     log('manager', 'Settings saved');
@@ -411,7 +530,7 @@ server.listen(PORT, HOST, () => {
   console.log(`ACE-Step folder: ${ACE_DIR}`);
   console.log(`Engine token: ${state.token}   ← use this to unlock the dashboard (open this app's address) or in Mirai Music → Settings → Engine`);
   log('manager', `Mirai Engine ${VERSION} started (${process.platform})`);
-  if (state.autoStart && isInstalled() && findUv()) {
+  if (state.autoStart && isInstalled()) {
     try { start(procs.api); } catch (e) { log('manager', `Auto-start failed: ${e.message}`); }
   }
 });

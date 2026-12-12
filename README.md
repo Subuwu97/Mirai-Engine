@@ -3,7 +3,7 @@
 A small Node server for the **GPU machine**, the companion to [Mirai Music](https://github.com/Subuwu97/mirai-music). It installs, configures and supervises ACE-Step 1.5, with its own **web dashboard**: open the engine's address in a browser and unlock it with the token. You can also manage it from Mirai Music → ⚙ Settings → **Engine (GPU)**.
 
 - No npm dependencies. Run `node server.js` (Node 20.12+).
-- Needs **git** and an **NVIDIA driver** (for `nvidia-smi` GPU stats). It installs **uv** automatically if it's missing.
+- Needs **git** and GPU drivers: **NVIDIA** (CUDA) or **AMD Radeon** (ROCm). It installs **uv** automatically if it's missing.
 - About **20 GB** of free disk space for ACE-Step and the model weights.
 
 ## Run
@@ -33,7 +33,21 @@ Open `http://<this-machine>:8010` (or the address Hexaris gives the app) and pas
 | Model settings | DiT + LM model, optional second DiT, port, listen address (0.0.0.0 by default), API key, written to `.env` and passed to the process |
 | Run | `uv run acestep-api`, health-checked, auto-start on boot, auto-restart on crash with backoff |
 | Web UI | `uv run acestep` on port 7860 (Gradio) for LoRA training |
-| Status | GPU name, VRAM, usage and temperature; free disk space; install state; live logs (last 3000 lines) |
+| Status | GPU name, VRAM, usage and temperature (nvidia-smi or rocm-smi); free disk space; install state; live logs (last 3000 lines) |
+
+## AMD Radeon (ROCm)
+
+The engine detects AMD cards (`rocm-smi`), or you can pick **GPU type → AMD Radeon (ROCm)** in the dashboard. ACE-Step's normal `uv run` installs CUDA PyTorch and would overwrite ROCm, so for AMD the engine instead:
+
+1. creates a Python 3.12 environment (`.venv` on Linux, `venv_rocm` on Windows),
+2. installs ROCm PyTorch (Linux: from the PyTorch ROCm index; Windows: ACE-Step's `requirements-rocm.txt`),
+3. installs ACE-Step on top with `--no-sources`,
+4. checks that PyTorch can see the GPU,
+5. runs `python acestep/api_server.py` with `ACESTEP_LM_BACKEND=pt` and `MIOPEN_FIND_MODE=FAST`.
+
+**RDNA3 cards** need the GFX override: `11.0.0` for RX 7900 XT/XTX and RX 9070 XT, `11.0.1` for RX 7800/7700 XT, `11.0.2` for RX 7600. Pick it in Model settings. ROCm drivers must already work on the machine (`rocm-smi` should list the card). Windows ROCm needs Python 3.12, which the engine fetches through uv. The Windows ROCm route is less tested than Linux.
+
+Switching GPU type later? Stop the model, save the new type, then click **Reinstall**.
 
 ## Options (`.env` or environment)
 
