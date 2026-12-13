@@ -86,6 +86,8 @@ Mirai Music's **Cover Studio** asks the engine for artwork. The engine runs a sm
 
 **Silent songs on AMD:** ACE-Step can produce invalid values (NaN) while turning the music into sound on some AMD setups, so the song saves but is silent. **Decode audio on → Auto** handles it: when Mirai Music reports a silent song, the engine moves audio decoding to the CPU and Mirai Music regenerates it. Decoding on the CPU adds a little time per song. You can also set it to CPU by hand.
 
+**Static instead of music:** on some ROCm setups, PyTorch's fast fused attention kernels return garbage instead of failing, so songs come out as noise. **🩺 Test GPU** runs matrix multiply, attention (each kernel), convolutions and normalisation on the GPU, compares them with the CPU, and turns on the fix it finds. **Attention kernels → Auto** does this by itself when Mirai Music reports a static song: it switches to **safe attention** (fused kernels off via `pyhooks/sitecustomize.py`, plus no flash-attn), restarts the model, and Mirai Music regenerates. If even basic math fails the test, the ROCm PyTorch build doesn't fit the GPU or driver. In that case, Reinstall for AMD with another ROCm index (e.g. `rocm6.3`).
+
 **AMD precision:** ACE-Step runs the audio model in **float32** on AMD by default. That's safe, but it uses twice the memory, so even turbo needs about 9–10 GB. **float16** halves that. If songs come out silent or fail with NaN errors in float16, go back to float32.
 
 **Leftover processes:** if the engine was killed (RAM, crash), an old model process can survive and keep the GPU full, so even the smallest model then runs out. The engine now stops such leftovers before every start. **🧹 Free GPU memory** does it on demand, and the log names anything else using the GPU.

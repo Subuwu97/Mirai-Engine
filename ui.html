@@ -167,10 +167,12 @@
         <div id="oomBox" class="note warn hidden"></div>
         <div id="ramBox" class="note warn hidden"></div>
         <div id="levelBox" class="note info hidden"></div>
+        <div id="testBox" class="note hidden"></div>
         <div class="row">
           <button class="btn primary" id="startBtn">▶ Start</button>
           <button class="btn hidden" id="restartBtn">↻ Restart</button>
           <button class="btn danger hidden" id="stopBtn">■ Stop</button>
+          <button class="btn" id="selftestBtn" title="Checks that the GPU calculates correctly (finds the cause of static or silent songs)">🩺 Test GPU</button>
           <button class="btn" id="freeGpuBtn" title="Stops the model and cover-art model, and any leftover model processes still holding GPU memory">🧹 Free GPU memory</button>
         </div>
       </div>
@@ -239,6 +241,13 @@
               <option value="auto">Auto · GPU, switches to CPU if songs come out silent</option>
               <option value="gpu">GPU · fastest</option>
               <option value="cpu">CPU · slower, fixes silent songs on AMD</option>
+            </select>
+          </label>
+          <label class="f"><span>Attention kernels</span>
+            <select name="MIRAI_ATTN">
+              <option value="auto">Auto · fast, switches to safe if songs come out as static</option>
+              <option value="fast">Fast</option>
+              <option value="safe">Safe · fixes static on some AMD cards, a bit slower</option>
             </select>
           </label>
           <label class="f amd-only"><span>AMD precision</span>
@@ -508,10 +517,24 @@
     // Auto memory level (stepped down after GPU out-of-memory)
     const lv = st.memLevel || {};
     const stepped = lv.mode === 'auto' && lv.level > 0, vaeAuto = st.vaeOnCpu && (st.config.env.MIRAI_VAE || 'auto') === 'auto';
-    show($('levelBox'), stepped || vaeAuto);
-    if (stepped || vaeAuto) $('levelBox').innerHTML = (stepped ? '🧠 Running in <b>' + esc(lv.name) + '</b> mode: ' + esc(lv.note) + '. The GPU ran out of memory, so the engine moved work to system RAM/CPU to keep going. ' : '') +
-      (vaeAuto ? '🔈 Audio is decoded on the <b>CPU</b> because a song came out silent on the GPU. ' : '') + '<button class="link" id="resetLevelBtn">Try GPU-only again</button>';
+    const attnAuto = st.attnSafe && (st.config.env.MIRAI_ATTN || 'auto') === 'auto';
+    show($('levelBox'), stepped || vaeAuto || attnAuto);
+    if (stepped || vaeAuto || attnAuto) $('levelBox').innerHTML = (stepped ? '🧠 Running in <b>' + esc(lv.name) + '</b> mode: ' + esc(lv.note) + '. The GPU ran out of memory, so the engine moved work to system RAM/CPU to keep going. ' : '') +
+      (vaeAuto ? '🔈 Audio is decoded on the <b>CPU</b> because a song came out silent on the GPU. ' : '') +
+      (attnAuto ? '🛡 <b>Safe attention</b> is on because a song came out as static. ' : '') + '<button class="link" id="resetLevelBtn">Try GPU-only again</button>';
     const rl = $('resetLevelBtn'); if (rl) rl.onclick = () => action('/gpu/reset-level', 'Next start will try the GPU first');
+
+    // Last GPU self-test
+    const tst = st.selftest;
+    $('selftestBtn').disabled = !st.installed || st.selftestRunning;
+    $('selftestBtn').textContent = st.selftestRunning ? '🩺 Testing…' : '🩺 Test GPU';
+    show($('testBox'), Boolean(tst));
+    if (tst) {
+      $('testBox').className = 'note ' + (tst.ok ? 'info' : 'warn');
+      $('testBox').innerHTML = '🩺 GPU test (' + new Date(tst.at).toLocaleString() + ', ' + esc(tst.dtype || '') + '): ' +
+        (tst.error ? esc(tst.error) : tst.ok ? '<b>all checks passed</b>. ' : '<b>wrong results in ' + esc(tst.bad.join(', ').replace(/_/g, ' ')) + '</b>. ') +
+        (tst.fix && tst.fix.message ? esc(tst.fix.message) : '');
+    }
 
     // System RAM: running out gets the engine killed and restarted (and signs you out on old versions)
     const mem = st.memory || {}, crash = st.lastUnexpectedExit;
@@ -668,6 +691,7 @@
       refresh();
     } catch (err) { toast('⚠ ' + err.message); $('cfgSave').disabled = false; }
   };
+  $('selftestBtn').onclick = (e) => action('/gpu/selftest', 'Testing the GPU. Results appear here and in the log.', e.currentTarget);
   $('freeGpuBtn').onclick = () => { if (confirm('Stop the music model and cover-art model and clear leftover processes from the GPU?')) action('/gpu/free', 'Freeing GPU memory…'); };
   $('cfgRestartBtn').onclick = () => { show($('cfgRestartNote'), false); show($('cfgRestartBtn'), false); action('/api/restart', 'Restarting with new settings…'); };
 

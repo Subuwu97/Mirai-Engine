@@ -10,7 +10,7 @@ import { spawn, execFile } from 'node:child_process';
 import { randomBytes, timingSafeEqual, scryptSync, createHash } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 
-const VERSION = '0.6.1';
+const VERSION = '0.7.0';
 const IS_WIN = process.platform === 'win32';
 // Hosting platforms (Hexaris, Docker panels…) hand the app its port in PORT — that has to win.
 const PORT = Number(process.env.PORT || process.env.ENGINE_PORT || 8010);
@@ -34,6 +34,7 @@ const DEFAULT_ENV = {
   MIRAI_MEMORY: 'auto', // auto | save | off (translated to ACE-Step offload flags)
   MIRAI_VAE: 'auto',     // where audio is decoded: auto (GPU, CPU after a silent result) | gpu | cpu
   MIRAI_ROCM_DTYPE: 'float32', // AMD only: float32 (safest) | float16 (half the memory)
+  MIRAI_ATTN: 'auto',    // attention kernels: auto (fast, safe after a bad song / failed GPU test) | fast | safe
 };
 const EDITABLE_ENV = [...Object.keys(DEFAULT_ENV), 'ACESTEP_CONFIG_PATH2', 'ACESTEP_CONFIG_PATH3'];
 
@@ -51,6 +52,8 @@ function loadState() {
     env: { ...DEFAULT_ENV, ...(s.env || {}) },
     memLevel: Number(s.memLevel) || 0,
     vaeCpuAuto: Boolean(s.vaeCpuAuto),
+    attnSafeAuto: Boolean(s.attnSafeAuto),
+    lastSelftest: s.lastSelftest || null,
     users: Array.isArray(s.users) ? s.users : [],   // [{ username, hash, createdAt }]
     // Cover-art image model (diffusers), loaded on demand next to ACE-Step
     image: { enabled: true, model: 'cagliostrolab/animagine-xl-4.0', lowVram: 'auto', idleMinutes: 10, port: 8002, ...(s.image || {}) },
@@ -231,6 +234,8 @@ const rocmPython = () => path.join(rocmVenvDir(), IS_WIN ? 'Scripts/python.exe' 
 /** Python inside ACE-Step's environment (ROCm venv for AMD, uv's .venv otherwise). */
 const envPython = () => (state.installedBackend === 'amd' ? rocmPython() : path.join(ACE_DIR, '.venv', IS_WIN ? 'Scripts/python.exe' : 'bin/python'));
 const IMAGE_SCRIPT = path.join(path.dirname(fileURLToPath(import.meta.url)), 'image_server.py');
+const SELFTEST_SCRIPT = path.join(path.dirname(fileURLToPath(import.meta.url)), 'gpu_selftest.py');
+const PYHOOKS_DIR = path.join(path.dirname(fileURLToPath(import.meta.url)), 'pyhooks');
 const hasSource = () => fs.existsSync(path.join(ACE_DIR, 'pyproject.toml'));
 const isInstalled = () => hasSource() && Boolean(state.installedBackend) &&
   (state.installedBackend !== 'amd' || fs.existsSync(rocmPython()));
@@ -507,7 +512,13 @@ function memoryEnv() {
   const vae = state.env.MIRAI_VAE || 'auto';
   if (vae === 'cpu' || (vae === 'auto' && state.vaeCpuAuto)) env.ACESTEP_VAE_ON_CPU = '1';
   if (vae === 'gpu') env.ACESTEP_VAE_ON_CPU = '0';
-  if (state.installedBackend === 'amd') env.ACESTEP_ROCM_DTYPE = state.env.MIRAI_ROCM_DTYPE === 'float16' ? 'float16' : 'float32';
+  if (state.installedBackend === 'amd') {
+    env.ACESTEP_ROCM_DTYPE = state.env.MIRAI_ROCM_DTYPE === 'float16' ? 'float16' : 'float32';
+    env.ACESTEP_USE_FLASH_ATTENTION = 'false'; // the flash-attn package isn't reliable on consumer Radeon cards
+  }
+  // Attention: "safe" turns off PyTorch's fused kernels (garbage/static on some ROCm GPUs) via pyhooks/sitecustomize.py
+  const attn = state.env.MIRAI_ATTN || 'auto';
+  if (attn === 'safe' || (attn === 'auto' && state.attnSafeAuto)) { env.MIRAI_ATTN = 'safe'; env.ACESTEP_USE_FLASH_ATTENTION = 'false'; }
   if (mode === 'off') Object.assign(env, { ACESTEP_OFFLOAD_TO_CPU: 'false', ACESTEP_OFFLOAD_DIT_TO_CPU: 'false', ACESTEP_LM_OFFLOAD_TO_CPU: 'false' });
   return env;
 }
@@ -536,6 +547,7 @@ function processEnv(p) {
   const env = { ...process.env, ...(state.installedBackend === 'amd' ? rocmEnv() : {}) };
   for (const [k, v] of Object.entries(state.env)) if (v !== '') env[k] = v; else delete env[k];
   Object.assign(env, memoryEnv());
+  env.PYTHONPATH = [PYHOOKS_DIR, env.PYTHONPATH].filter(Boolean).join(path.delimiter);
   if (p.name === 'ui') {
     env.GRADIO_SERVER_NAME = '0.0.0.0';
     env.GRADIO_SERVER_PORT = String(state.uiPort);
@@ -755,6 +767,77 @@ async function freeGpu(why = 'before starting') {
     }
   }
   return { killed: left.map((t) => t.pid), vramUsedMB: g?.memUsedMB ?? null, vramTotalMB: g?.memTotalMB ?? null };
+}
+
+// ---------------------------------------------------------------------------
+// GPU self-test: compares GPU math with the CPU to find kernels that return garbage
+// ---------------------------------------------------------------------------
+let selftestRunning = false;
+async function runSelftest({ apply = true } = {}) {
+  if (!isInstalled()) throw httpError(400, 'Install ACE-Step first');
+  if (selftestRunning) throw httpError(409, 'The GPU test is already running');
+  selftestRunning = true;
+  log('manager', '🩺 Testing GPU math (matrix multiply, attention, convolution) against the CPU…');
+  try {
+    const env = processEnv({ name: 'test' });
+    let text = '';
+    await new Promise((resolve, reject) => {
+      const c = spawn(envPython(), [SELFTEST_SCRIPT], { cwd: ACE_DIR, env, windowsHide: true });
+      c.stdout.on('data', (d) => { text += d; });
+      c.stderr.on('data', (d) => { const t = String(d).trim(); if (t && !/Warning|warn\(/.test(t)) log('test', t.slice(0, 500)); });
+      const timer = setTimeout(() => { c.kill('SIGKILL'); reject(new Error('The GPU test took too long')); }, 180_000);
+      c.on('exit', () => { clearTimeout(timer); resolve(); });
+      c.on('error', (e) => { clearTimeout(timer); reject(e); });
+    });
+    const line = text.split('\n').find((l) => l.startsWith('MIRAI_SELFTEST '));
+    if (!line) throw new Error(`The GPU test gave no result. ${text.trim().slice(-300)}`);
+    const r = JSON.parse(line.slice('MIRAI_SELFTEST '.length));
+    if (r.error) log('manager', `🩺 GPU test: ${r.error}`);
+    for (const [name, t] of Object.entries(r.tests || {})) {
+      if (t.ok === null) continue;
+      log('manager', `🩺 ${t.ok ? '✓' : '✗'} ${name.replace(/_/g, ' ')}${t.ok ? '' : ` (wrong by ${t.err === 'nan/inf' ? 'NaN' : `${Math.round(Number(t.err) * 100)}%`})`}`);
+    }
+    log('manager', `🩺 ${r.device || 'GPU'} · PyTorch ${r.torch}${r.hip ? ` · ROCm ${r.hip}` : ''} · ${r.dtype}: ${r.fix?.message || ''}`);
+    state.lastSelftest = { at: Date.now(), ok: r.ok, device: r.device, dtype: r.dtype, bad: r.bad || [], fix: r.fix || null, error: r.error || null };
+    let applied = null;
+    if (apply && r.fix?.kind === 'safe_attention' && (state.env.MIRAI_ATTN || 'auto') === 'auto' && !state.attnSafeAuto) { state.attnSafeAuto = true; applied = 'safe attention'; }
+    if (apply && r.fix?.kind === 'vae_cpu' && (state.env.MIRAI_VAE || 'auto') === 'auto' && !state.vaeCpuAuto) { state.vaeCpuAuto = true; applied = 'audio decoding on the CPU'; }
+    saveState();
+    if (applied) log('manager', `🩺 Turned on ${applied}. Restart the model to use it.`);
+    return { ...state.lastSelftest, applied };
+  } finally {
+    selftestRunning = false;
+  }
+}
+
+/** A song came out silent or as static: fix the most likely cause, one step at a time. */
+async function handleBadAudio(kind) {
+  const steps = [];
+  const attnAuto = (state.env.MIRAI_ATTN || 'auto') === 'auto';
+  const vaeAuto = (state.env.MIRAI_VAE || 'auto') === 'auto';
+  const tryAttention = async () => {
+    if (!attnAuto || state.attnSafeAuto) return false;
+    let r = null;
+    try { r = await runSelftest({ apply: true }); } catch (e) { log('manager', `GPU test failed: ${e.message}`); }
+    if (r?.fix?.kind === 'broken_stack') return false; // safe mode won't help; logged by the test
+    if (!state.attnSafeAuto) { state.attnSafeAuto = true; saveState(); } // static strongly points at attention even if the quick test passed
+    steps.push('safe attention');
+    return true;
+  };
+  const tryVae = () => { if (!vaeAuto || state.vaeCpuAuto) return false; state.vaeCpuAuto = true; saveState(); steps.push('audio decoding on the CPU'); return true; };
+  const tryFloat32 = () => {
+    if (state.installedBackend !== 'amd' || state.env.MIRAI_ROCM_DTYPE !== 'float16') return false;
+    state.env.MIRAI_ROCM_DTYPE = 'float32'; saveState(); steps.push('float32 precision'); return true;
+  };
+  const order = kind === 'static' ? [tryAttention, tryFloat32, tryVae] : [tryVae, tryFloat32, tryAttention];
+  for (const step of order) if (await step()) break;
+  if (!steps.length) {
+    log('manager', `⚠ Mirai Music reported a ${kind} song, and every automatic fix is already on. Run 🩺 Test GPU and check its result. Usually the ROCm PyTorch build doesn't match this GPU or driver: try Reinstall for AMD with another ROCm index (e.g. rocm6.3), or GPU memory “CPU only”.`);
+    return { switched: false };
+  }
+  log('manager', `⚠ Mirai Music reported a ${kind} song. Turning on ${steps.join(', ')} and restarting the model.`);
+  setTimeout(async () => { try { await stop(procs.api); procs.api.restarts = 0; await cleanStart(procs.api); } catch (e) { log('manager', `Restart failed: ${e.message}`); } }, 500);
+  return { switched: true, applied: steps };
 }
 
 /** Start after making sure no stale model is sitting on the GPU. */
@@ -1209,6 +1292,9 @@ async function status() {
     ramKillAt: lastRamKill || null,
     memory: memoryInfo(),
     vaeOnCpu: memoryEnv().ACESTEP_VAE_ON_CPU === '1',
+    attnSafe: memoryEnv().MIRAI_ATTN === 'safe',
+    selftest: state.lastSelftest,
+    selftestRunning,
     memLevel: { level: state.memLevel || 0, name: MEM_LEVELS[state.memLevel || 0].name, note: MEM_LEVELS[state.memLevel || 0].note, mode: state.env.MIRAI_MEMORY || 'auto' },
     lastUnexpectedExit,
     training: (() => { const a = activeTraining(); return a ? { id: a.id, name: a.name, status: a.status, stage: a.stage, progress: a.progress } : null; })(),
@@ -1286,24 +1372,22 @@ const routes = {
       if (body.rocm.torchIndex !== undefined) state.rocm.torchIndex = String(body.rocm.torchIndex).trim();
     }
     saveState();
-    if (body.env) { state.memLevel = 0; if (body.env.MIRAI_VAE && body.env.MIRAI_VAE !== 'auto') state.vaeCpuAuto = false; saveState(); } // new models or memory mode: try the GPU again
+    if (body.env) { state.memLevel = 0; if (body.env.MIRAI_VAE && body.env.MIRAI_VAE !== 'auto') state.vaeCpuAuto = false; if (body.env.MIRAI_ATTN && body.env.MIRAI_ATTN !== 'auto') state.attnSafeAuto = false; saveState(); } // new models or memory mode: try the GPU again
     await writeAceEnv();
     log('manager', 'Settings saved');
     return { ok: true, restartNeeded: Boolean(procs.api.child) };
   },
   'POST /api/start': async () => { await cleanStart(procs.api); return procView(procs.api); },
-  'POST /report/silent-audio': async () => {
-    // Mirai Music found that every take of a song was silent.
-    if ((state.env.MIRAI_VAE || 'auto') !== 'auto' || state.vaeCpuAuto) {
-      log('manager', '⚠ Mirai Music reported a silent song (audio decode is already on the CPU or set by hand). Try AMD precision float32, or another model.');
-      return { switched: false };
-    }
-    state.vaeCpuAuto = true; saveState();
-    log('manager', '⚠ Mirai Music reported a silent song: the GPU produced invalid values while decoding audio. Switching audio decoding to the CPU (slower, but reliable) and restarting the model.');
-    setTimeout(async () => { try { await stop(procs.api); procs.api.restarts = 0; await cleanStart(procs.api); } catch (e) { log('manager', `Restart failed: ${e.message}`); } }, 500);
-    return { switched: true };
+  'POST /report/silent-audio': async (req) => {
+    const body = await readJson(req).catch(() => ({}));
+    return handleBadAudio(body.kind === 'static' ? 'static' : 'silent');
   },
-  'POST /gpu/reset-level': async () => { state.memLevel = 0; state.vaeCpuAuto = false; saveState(); log('manager', 'Memory mode reset: the model will try the GPU first again'); return { ok: true }; },
+  'POST /gpu/selftest': async () => {
+    const r = await runSelftest({ apply: true });
+    if (r.applied && procs.api.child) setTimeout(async () => { try { await stop(procs.api); procs.api.restarts = 0; await cleanStart(procs.api); } catch (e) { log('manager', e.message); } }, 300);
+    return r;
+  },
+  'POST /gpu/reset-level': async () => { state.memLevel = 0; state.vaeCpuAuto = false; state.attnSafeAuto = false; saveState(); log('manager', 'Memory mode reset: the model will try the GPU first again'); return { ok: true }; },
   'POST /gpu/free': async () => {
     // Free everything: our own model + cover-art processes and any leftovers.
     await Promise.all([stop(procs.api), stop(procs.img), stop(procs.ui)]);
