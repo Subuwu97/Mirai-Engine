@@ -10,7 +10,7 @@ import { spawn, execFile } from 'node:child_process';
 import { randomBytes, timingSafeEqual, scryptSync, createHash } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 
-const VERSION = '0.7.7';
+const VERSION = '0.7.8';
 const IS_WIN = process.platform === 'win32';
 // Hosting platforms (Hexaris, Docker panels…) hand the app its port in PORT — that has to win.
 const PORT = Number(process.env.PORT || process.env.ENGINE_PORT || 8010);
@@ -504,8 +504,15 @@ const MEM_LEVELS = [
   { name: 'CPU only', note: 'no GPU at all: always works, but a song takes many minutes',
     env: { ACESTEP_DEVICE: 'cpu', ACESTEP_LM_DEVICE: 'cpu', ACESTEP_LM_BACKEND: 'pt' } },
 ];
+let trainingMode = false; // while a style trains: no RAM offload (ACE-Step's training prep mixes up CPU/GPU tensors with it) and no planner
 function memoryEnv() {
   const env = { PYTORCH_CUDA_ALLOC_CONF: 'expandable_segments:True', PYTORCH_HIP_ALLOC_CONF: 'expandable_segments:True' };
+  if (trainingMode) {
+    Object.assign(env, { ACESTEP_OFFLOAD_TO_CPU: 'false', ACESTEP_OFFLOAD_DIT_TO_CPU: 'false', ACESTEP_LM_OFFLOAD_TO_CPU: 'false', ACESTEP_INIT_LLM: 'false' });
+    if (state.installedBackend === 'amd') { env.ACESTEP_ROCM_DTYPE = state.env.MIRAI_ROCM_DTYPE === 'float16' ? 'float16' : 'float32'; env.ACESTEP_USE_FLASH_ATTENTION = 'false'; }
+    if ((state.env.MIRAI_ATTN || 'auto') === 'safe' || ((state.env.MIRAI_ATTN || 'auto') === 'auto' && state.attnSafeAuto)) env.MIRAI_ATTN = 'safe';
+    return env;
+  }
   const mode = state.env.MIRAI_MEMORY || 'auto';
   if (mode === 'auto') Object.assign(env, MEM_LEVELS[Math.min(state.memLevel || 0, 1)].env);
   if (mode === 'cpu-planner') Object.assign(env, MEM_LEVELS[2].env);
@@ -1123,6 +1130,17 @@ function explainPreprocessFailure(fromSeq) {
   return (reason ? `Reason from ACE-Step: ${reason}.` : 'ACE-Step logged no reason.') + hint;
 }
 
+/** Wait until the ACE-Step API answers after a (re)start. */
+async function waitForApi(timeoutMs) {
+  const until = Date.now() + timeoutMs;
+  while (Date.now() < until) {
+    if (procs.api.status === 'running') return;
+    if (procs.api.status === 'crashed' || (!procs.api.child && !procs.api.restartTimer)) throw new Error(`The model didn't start for training: ${procs.api.lastError || 'see the log'}`);
+    await new Promise((r) => setTimeout(r, 1000));
+  }
+  throw new Error('The model took too long to start for training');
+}
+
 async function runTraining(j) {
   const dir = jobDir(j);
   const set = (patch) => { Object.assign(j, patch); saveTrain(); };
@@ -1137,6 +1155,14 @@ async function runTraining(j) {
       await new Promise((r) => setTimeout(r, 2000));
     }
     if (!j.files.some((f) => f.uploaded)) throw new Error('No songs were uploaded');
+    // Restart the model in training mode (everything on the GPU, no planner) so preprocessing works.
+    if (!trainingMode) {
+      trainingMode = true;
+      set({ status: 'scanning', stage: 'Restarting the model for training', progress: 0.01, startedAt: Date.now(), error: null });
+      log('manager', `Style “${j.name}”: restarting the model in training mode (everything on the GPU, planner off)…`);
+      await stop(procs.api); procs.api.restarts = 0; await cleanStart(procs.api);
+      await waitForApi(15 * 60_000);
+    }
     // ACE-Step loads the music model lazily on the first song; its training routes don't, so load it now.
     const health = await aceApi('GET', '/health').catch(() => ({}));
     if (!health.models_initialized) {
@@ -1230,6 +1256,11 @@ async function runTraining(j) {
     delete j.stopRequested; delete j.stopSent; saveTrain();
     const next = trainJobs.find((x) => x.status === 'queued');
     if (next) runTraining(next);
+    else if (trainingMode) {
+      trainingMode = false;
+      log('manager', 'Training finished: restarting the model in normal mode for making songs');
+      (async () => { try { await stop(procs.api); procs.api.restarts = 0; await cleanStart(procs.api); } catch (e) { log('manager', `Restart failed: ${e.message}`); } })();
+    }
   }
 }
 
