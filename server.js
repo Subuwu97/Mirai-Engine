@@ -10,7 +10,7 @@ import { spawn, execFile } from 'node:child_process';
 import { randomBytes, timingSafeEqual, scryptSync, createHash } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 
-const VERSION = '0.7.9';
+const VERSION = '0.7.10';
 const IS_WIN = process.platform === 'win32';
 // Hosting platforms (Hexaris, Docker panels…) hand the app its port in PORT — that has to win.
 const PORT = Number(process.env.PORT || process.env.ENGINE_PORT || 8010);
@@ -1128,7 +1128,7 @@ function explainPreprocessFailure(fromSeq) {
   const lines = logs.filter((l) => l.n > fromSeq && l.src === 'api').map((l) => l.text);
   const hookOk = logs.some((l) => l.src === 'api' && /\[mirai\] Audio load\/save fallbacks ready/.test(l.text));
   const hookBad = [...logs].reverse().find((l) => l.src === 'api' && /\[mirai\] Audio fallbacks NOT active/.test(l.text));
-  const errs = lines.filter((t) => /^\s*[\w.]*(Error|Exception)\b[:(]|out of memory|No labeled samples|Error preprocessing/i.test(t) && !/^\s*File "/.test(t));
+  const errs = lines.filter((t) => /\b[\w.]*(Error|Exception)\b\s*[:(]|\|\s*(ERROR|CRITICAL)\s*\||out of memory|No labeled samples|Error preprocessing|Memory access fault|hipError/i.test(t) && !/^\s*File "/.test(t));
   const reason = errs.slice(-3).join(' · ').slice(0, 500);
   let hint = '';
   if (hookBad) hint = ` The audio fallback isn't active (${hookBad.text.replace(/^.*NOT active:\s*/, '').slice(0, 120)}).`;
@@ -1143,7 +1143,10 @@ function modelDiedReason(fromSeq, err) {
   const recent = logs.filter((l) => l.n > fromSeq);
   const ram = recent.find((l) => l.src === 'manager' && /RAM almost full|ran out of RAM|killed by the system/i.test(l.text));
   const oom = [...recent].reverse().find((l) => l.src === 'api' && /out of memory/i.test(l.text));
-  const errLine = [...recent].reverse().find((l) => l.src === 'api' && /^\s*[\w.]*(Error|Exception)\b[:(]|Segmentation fault|core dumped|Killed/i.test(l.text));
+  // ACE-Step's own lines carry a timestamp prefix ("2026-… | ERROR | …"), so look anywhere in the line.
+  const apiLines = recent.filter((l) => l.src === 'api' && !/^\s*File "|^\s*\^+\s*$|Traceback \(most recent/.test(l.text));
+  const errLine = [...apiLines].reverse().find((l) => /\b[\w.]*(Error|Exception)\b\s*[:(]|\|\s*(ERROR|CRITICAL)\s*\||Segmentation fault|core dumped|Memory access fault|hipError|HSA_STATUS|Aborted|Killed/i.test(l.text))
+    || apiLines[apiLines.length - 1];
   const exit = procs.api.lastError;
   if (ram) return `The model was stopped because the server ran out of RAM (${ram.text.replace(/^⚠\s*/, '').slice(0, 160)}). Training loads the whole model, which needs more RAM: close other apps, add swap, or set AMD precision to float16.`;
   if (oom) return `The model ran out of GPU memory: ${oom.text.slice(0, 200)}${oomHint(oom.text)}`;
