@@ -10,7 +10,7 @@ import { spawn, execFile } from 'node:child_process';
 import { randomBytes, timingSafeEqual, scryptSync, createHash } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 
-const VERSION = '0.7.5';
+const VERSION = '0.7.6';
 const IS_WIN = process.platform === 'win32';
 // Hosting platforms (Hexaris, Docker panels…) hand the app its port in PORT — that has to win.
 const PORT = Number(process.env.PORT || process.env.ENGINE_PORT || 8010);
@@ -1091,6 +1091,21 @@ async function aceApi(method, p, body, timeoutMs = 120_000) {
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
+/** Pull the real reason out of the model's log after preprocessing produced nothing. */
+function explainPreprocessFailure(fromSeq) {
+  const lines = logs.filter((l) => l.n > fromSeq && l.src === 'api').map((l) => l.text);
+  const hookOk = logs.some((l) => l.src === 'api' && /\[mirai\] Audio load\/save fallbacks ready/.test(l.text));
+  const hookBad = [...logs].reverse().find((l) => l.src === 'api' && /\[mirai\] Audio fallbacks NOT active/.test(l.text));
+  const errs = lines.filter((t) => /^\s*[\w.]*(Error|Exception)\b[:(]|out of memory|No labeled samples|Error preprocessing/i.test(t) && !/^\s*File "/.test(t));
+  const reason = errs.slice(-3).join(' · ').slice(0, 500);
+  let hint = '';
+  if (hookBad) hint = ` The audio fallback isn't active (${hookBad.text.replace(/^.*NOT active:\s*/, '').slice(0, 120)}).`;
+  else if (!hookOk) hint = ' The model was started before the audio fallback existed: restart the model (Restart button) and Retry.';
+  else if (/out of memory/i.test(reason)) hint = ' The GPU ran out of memory while encoding: set AMD precision to float16, free the GPU, and Retry.';
+  else if (/torchcodec|load_with_torchcodec/i.test(reason)) hint = ' Loading audio still goes through torchcodec: restart the model so the fallback loads.';
+  return (reason ? `Reason from ACE-Step: ${reason}.` : 'ACE-Step logged no reason.') + hint;
+}
+
 async function runTraining(j) {
   const dir = jobDir(j);
   const set = (patch) => { Object.assign(j, patch); saveTrain(); };
@@ -1115,6 +1130,7 @@ async function runTraining(j) {
     if (j.stopRequested) throw Object.assign(new Error('Stopped'), { stopped: true });
 
     set({ status: 'preprocessing', stage: 'Encoding audio for training', progress: 0.05 });
+    const preLogFrom = logSeq;
     const pre = await aceApi('POST', '/v1/dataset/preprocess_async', { output_dir: path.join(dir, 'tensors'), skip_existing: false });
     if (!pre.task_id) throw new Error(pre.message || 'Preprocessing did not start');
     for (;;) {
@@ -1129,7 +1145,7 @@ async function runTraining(j) {
     // Preprocessing "completes" even if it couldn't read a single song, so check that it produced something.
     const tensors = (() => { try { return fs.readdirSync(path.join(dir, 'tensors')).filter((n) => /\.(pt|safetensors|npz)$/i.test(n)).length; } catch { return 0; } })();
     log('manager', `Style “${j.name}”: ${tensors} of ${j.files.length} song(s) ready for training`);
-    if (!tensors) throw new Error('ACE-Step couldn\'t read any of the songs while preparing them (see the model log above). Update Mirai Engine to 0.7.5+ (it fixes audio loading on AMD), then Retry.');
+    if (!tensors) throw new Error(`ACE-Step couldn't prepare any of the songs. ${explainPreprocessFailure(preLogFrom)}`);
 
     const s = j.settings;
     set({ status: 'training', stage: 'Training', progress: 0.15, lossHistory: [] });

@@ -117,6 +117,6 @@ if os.environ.get("MIRAI_SAFE_AUDIO_SAVE") == "1":
                 return (t.transpose(0, 1).contiguous() if channels_first else t), int(sr)
 
         torchaudio.load = _mirai_load
+        print(f"[mirai] Audio load/save fallbacks ready (torchaudio {getattr(torchaudio, '__version__', '?')})", flush=True)
     except Exception as exc:
-        if os.environ.get("MIRAI_HOOK_DEBUG"):
-            print(f"[mirai] audio load patch skipped: {exc}", flush=True)
+        print(f"[mirai] Audio fallbacks NOT active: {exc}", flush=True)
