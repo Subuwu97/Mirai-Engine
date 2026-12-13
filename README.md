@@ -42,7 +42,32 @@ More options (from PowerShell in this folder, or after the `.bat`):
 | `.\start-engine.ps1 -RemoveStartup` | undo that |
 | `stop-engine.bat` / `.\start-engine.ps1 -Stop` | stop the engine **and** the model processes it started |
 
-**GPU support on Windows:** NVIDIA cards work as on Linux. AMD Radeon cards aren't supported on native Windows yet (PyTorch's ROCm builds for Windows are still previews), so the engine falls back to the CPU, which is very slow. For a Radeon such as an RX 7900 XTX, run the engine on Linux, or under WSL2 on Windows, where ROCm supports the RX 7900 series.
+**GPU support on Windows:** NVIDIA cards work as on Linux. AMD Radeon cards aren't supported on native Windows (PyTorch's ROCm builds for Windows are still previews), so use **WSL2** for them (below).
+
+## WSL2 (AMD Radeon on a Windows PC) 🐧
+
+Use this for a Radeon RX 7000/9000 card, such as an RX 7900 XTX, on Windows. The engine runs inside Ubuntu on WSL2 and reaches the GPU through `/dev/dxg`.
+
+1. **Windows:** install the latest **AMD Software: Adrenalin Edition** that lists *WSL2* support (see AMD's ROCm-on-WSL compatibility page for your card), then, in PowerShell:
+   ```powershell
+   wsl --install -d Ubuntu-24.04
+   wsl --update
+   ```
+2. **In Ubuntu (WSL):** install ROCm for WSL by following AMD's guide [*Use ROCm on Radeon GPUs in WSL*](https://rocm.docs.amd.com/projects/radeon-ryzen/en/latest/docs/install/installrad/wsl/howto_wsl.html). Its exact commands depend on your driver and ROCm version. Check it worked:
+   ```bash
+   rocminfo | grep -E "Marketing Name|gfx"     # should list your Radeon and e.g. gfx1100
+   ```
+3. **Node.js, Git and the engine** (inside Ubuntu):
+   ```bash
+   sudo apt update && sudo apt install -y git curl ffmpeg
+   curl -fsSL https://deb.nodesource.com/setup_22.x | sudo -E bash - && sudo apt install -y nodejs
+   git clone https://github.com/Subuwu97/Mirai-Engine.git ~/mirai-engine && cd ~/mirai-engine
+   node server.js
+   ```
+   Keep the engine and ACE-Step **inside the Linux file system** (`~/…`), not under `/mnt/c`, where installs are very slow.
+4. Open `http://localhost:8010` in Windows, click **Install**, then **Start**. The engine detects WSL. After installing ROCm PyTorch, it swaps in the system ROCm runtime (`/opt/rocm/lib/libhsa-runtime64.so`) as AMD's guide requires. The RX 7900 XTX (gfx1100) needs no GFX override.
+5. **Mirai Music on another PC:** WSL2 is reachable through Windows. Either turn on *mirrored networking* (in `%UserProfile%\.wslconfig`, add `[wsl2]` then `networkingMode=mirrored`, then run `wsl --shutdown`), or use the Windows PC's address with port forwarding. Then run `start-engine.ps1 -OpenFirewall` on Windows (or allow ports 8010 and 8001 yourself).
+6. **Start automatically:** create a Windows scheduled task that runs `wsl -d Ubuntu-24.04 -- bash -lc "cd ~/mirai-engine && node server.js"` at sign-in.
 
 ## What it does
 

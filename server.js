@@ -10,8 +10,10 @@ import { spawn, execFile } from 'node:child_process';
 import { randomBytes, timingSafeEqual, scryptSync, createHash } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 
-const VERSION = '0.7.13';
+const VERSION = '0.8.0';
 const IS_WIN = process.platform === 'win32';
+// WSL2 on Windows: the GPU appears as /dev/dxg (no /dev/kfd, no /sys/class/drm cards)
+const IS_WSL = process.platform === 'linux' && (fs.existsSync('/dev/dxg') || /microsoft/i.test((() => { try { return fs.readFileSync('/proc/version', 'utf8'); } catch { return ''; } })()));
 // Hosting platforms (Hexaris, Docker panels…) hand the app its port in PORT — that has to win.
 const PORT = Number(process.env.PORT || process.env.ENGINE_PORT || 8010);
 const HOST = process.env.ENGINE_HOST || '0.0.0.0';
@@ -210,6 +212,11 @@ function sysfsGpus() {
 /** Can this process actually use the AMD compute device? */
 function amdAccess() {
   if (IS_WIN) return { ok: true };
+  if (IS_WSL) {
+    if (!fs.existsSync('/dev/dxg')) return { ok: false, code: 'no-dxg', reason: 'WSL has no /dev/dxg: update WSL (wsl --update) and install the AMD Adrenalin driver with WSL2 support on Windows.' };
+    if (!findTool('rocminfo')) return { ok: false, code: 'no-rocm', reason: 'ROCm for WSL isn\'t installed in this Linux distro. Follow AMD\'s "Use ROCm on Radeon GPUs in WSL" guide, then check that rocminfo lists your Radeon.' };
+    return { ok: true };
+  }
   if (!fs.existsSync('/dev/kfd')) {
     const seen = fs.existsSync('/sys/class/drm') && sysfsGpus().some((g) => g.vendor === 'amd' && !g.integrated);
     return {
@@ -227,6 +234,7 @@ function amdAccess() {
 
 function detectBackend() {
   if (findTool('nvidia-smi') || fs.existsSync('/proc/driver/nvidia/version')) return 'nvidia';
+  if (IS_WSL && fs.existsSync('/dev/dxg') && (findTool('rocminfo') || fs.existsSync('/opt/rocm'))) return 'amd';
   if (findTool('rocm-smi') || findTool('amd-smi') || fs.existsSync('/dev/kfd') || sysfsGpus().some((g) => g.vendor === 'amd')) return 'amd';
   return 'cpu';
 }
@@ -451,6 +459,18 @@ function pythonSteps(backend) {
     ['Checking ACE-Step imports', async () => {
       await run('install', py(), ['-c', 'import acestep; print("ACE-Step package OK:", acestep.__file__)'], { cwd: ACE_DIR, env: rocmEnv() });
     }],
+    ['Using the system ROCm runtime inside PyTorch (WSL only)', async () => {
+      // AMD's WSL guide: PyTorch's bundled libhsa-runtime64 can't talk to the GPU through WSL; use the one from /opt/rocm.
+      if (!IS_WSL) return log('manager', 'Not WSL, nothing to do');
+      const sysLib = ['/opt/rocm/lib'].flatMap((d) => { try { return fs.readdirSync(d).filter((n) => /^libhsa-runtime64\.so\.\d/.test(n)).map((n) => path.join(d, n)); } catch { return []; } })
+        .sort((a, b) => b.length - a.length || b.localeCompare(a))[0];
+      if (!sysLib) { log('manager', '⚠ /opt/rocm/lib/libhsa-runtime64.so.* not found. Install ROCm for WSL first, then click Reinstall.'); return; }
+      const loc = await new Promise((resolve) => execFile(py(), ['-c', 'import torch, os; print(os.path.join(os.path.dirname(torch.__file__), "lib"))'], { timeout: 120_000 }, (e, out) => resolve(e ? null : String(out).trim())));
+      if (!loc) throw new Error('Couldn\'t find PyTorch\'s lib folder');
+      for (const n of fs.readdirSync(loc).filter((n) => /^libhsa-runtime64\.so/.test(n))) await fsp.rm(path.join(loc, n), { force: true });
+      await fsp.copyFile(sysLib, path.join(loc, 'libhsa-runtime64.so'));
+      log('manager', `✓ PyTorch now uses ${sysLib}`);
+    }],
     ['Checking that PyTorch sees the AMD GPU', async () => {
       await run('install', py(), ['-c', 'import torch; ok = torch.cuda.is_available(); print("ROCm/HIP:", torch.version.hip, "| GPU visible:", ok, "|", torch.cuda.get_device_name(0) if ok else "none"); import sys; sys.exit(0 if ok else 3)'], { cwd: ACE_DIR, env: rocmEnv() })
         .catch(() => log('manager', '⚠ PyTorch can\'t see the GPU yet. Check that ROCm drivers work (rocm-smi) and try setting the GFX override for RDNA3 cards.'));
@@ -465,6 +485,7 @@ function rocmEnv() {
   const paths = [ACE_DIR, path.join(ACE_DIR, 'acestep', 'third_parts', 'nano-vllm')].filter((p) => fs.existsSync(p));
   env.PYTHONPATH = [...paths, process.env.PYTHONPATH].filter(Boolean).join(path.delimiter);
   if (state.rocm.gfx) env.HSA_OVERRIDE_GFX_VERSION = state.rocm.gfx;
+  if (IS_WSL) env.HSA_ENABLE_DXG_DETECTION = '1'; // needed by older ROCm-on-WSL releases, ignored by newer ones
   if (state.rocm.device !== '') env.HIP_VISIBLE_DEVICES = state.rocm.device;
   return env;
 }
@@ -913,6 +934,10 @@ async function cleanStart(p) {
 async function gpuInfo() {
   const n = await nvidiaInfo();
   if (n.available) return n;
+  if (IS_WSL && fs.existsSync('/dev/dxg')) {
+    const w = await wslAmdInfo();
+    if (w.length) return { available: true, vendor: 'amd', source: 'rocminfo (WSL)', gpus: w, ignored: [], access: amdAccess() };
+  }
   const sys = sysfsGpus().filter((g) => g.vendor === 'amd');
   const a = await amdInfo();
   if (a.available || sys.length) {
@@ -926,6 +951,25 @@ async function gpuInfo() {
     available: false,
     note: 'No GPU found. The engine checked nvidia-smi, rocm-smi, /dev/kfd and /sys/class/drm. If this app runs in a container, pass the GPU through; otherwise check the GPU driver is loaded.',
   };
+}
+
+/** WSL: no sysfs/rocm-smi, so list Radeon agents from rocminfo. */
+function wslAmdInfo() {
+  return new Promise((resolve) => {
+    const bin = findTool('rocminfo');
+    if (!bin) return resolve([]);
+    execFile(bin, [], { timeout: 15000, env: { ...process.env, HSA_ENABLE_DXG_DETECTION: '1' } }, (err, out) => {
+      if (err && !out) return resolve([]);
+      const gpus = [];
+      for (const block of String(out).split(/\*{5,}\s*\n\s*Agent \d+/i)) {
+        if (!/Device Type:\s*GPU/i.test(block)) continue;
+        const name = /Marketing Name:\s*(.+)/i.exec(block)?.[1]?.trim() || 'AMD GPU';
+        const gfx = /Name:\s*(gfx[0-9a-f]+)/i.exec(block)?.[1] || '';
+        gpus.push({ vendor: 'amd', name, gfx, rocmIndex: gpus.length, suggestedGfx: '', memTotalMB: 0, memUsedMB: 0, utilization: 0, tempC: 0 });
+      }
+      resolve(gpus);
+    });
+  });
 }
 
 function amdInfo() {
