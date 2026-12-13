@@ -10,7 +10,7 @@ import { spawn, execFile } from 'node:child_process';
 import { randomBytes, timingSafeEqual, scryptSync, createHash } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 
-const VERSION = '0.5.1';
+const VERSION = '0.5.2';
 const IS_WIN = process.platform === 'win32';
 // Hosting platforms (Hexaris, Docker panels…) hand the app its port in PORT — that has to win.
 const PORT = Number(process.env.PORT || process.env.ENGINE_PORT || 8010);
@@ -494,6 +494,7 @@ function memoryEnv() {
 
 // Out-of-memory errors from ACE-Step, surfaced on the dashboard with a fix.
 let lastOom = 0;
+let lastRamKill = 0;
 
 function processEnv(p) {
   const env = { ...process.env, ...(state.installedBackend === 'amd' ? rocmEnv() : {}) };
@@ -530,6 +531,9 @@ function start(p, { fromJob = false } = {}) {
   const child = spawn(cmd, args, { cwd: ACE_DIR, env: processEnv(p), detached: !IS_WIN, windowsHide: true });
   p.child = child;
   p.pid = child.pid;
+  // If RAM runs out, let the kernel pick the model process instead of the engine, so the
+  // dashboard (and your sign-in) survive and we can restart the model.
+  if (process.platform === 'linux' && child.pid) try { fs.writeFileSync(`/proc/${child.pid}/oom_score_adj`, '900'); } catch { /* not allowed: fine */ }
   child.stdout.on('data', (d) => log(p.name, d));
   child.stderr.on('data', (d) => log(p.name, d));
   child.on('error', (err) => { p.lastError = err.message; log('manager', `${p.name}: ${err.message}`); });
@@ -540,6 +544,12 @@ function start(p, { fromJob = false } = {}) {
     if (!p.wanted) { p.status = 'stopped'; log('manager', `${p.name} stopped`); return; }
     p.status = 'crashed';
     p.lastError = `exited with ${signal || `code ${code}`}`;
+    if (signal === 'SIGKILL' || code === 137) {
+      const m = memoryInfo();
+      p.lastError = `was killed by the system (SIGKILL), almost always because it ran out of RAM. Free now: ${(m.availableMB / 1024).toFixed(1)} GB` +
+        (m.limitMB ? `, service limit ${(m.limitMB / 1024).toFixed(1)} GB` : '');
+      lastOom = Date.now(); lastRamKill = Date.now();
+    }
     log('manager', `${p.name} ${p.lastError}`);
     if (state.autoRestart) {
       if (uptime > 5 * 60_000) p.restarts = 0; // it ran fine for a while; reset backoff
@@ -725,7 +735,16 @@ function httpError(status, message) { const e = new Error(message); e.status = s
 const STARTED_AT = Date.now();
 const SETUP_WINDOW_MS = Number(process.env.ENGINE_SETUP_MINUTES || 30) * 60_000; // first account must be created within 30 min of start (restart to reopen)
 const SESSION_MS = 14 * 864e5;
-const sessions = new Map(); // sha256(token) → { username, expires }
+const SESSIONS_FILE = path.join(DATA, 'sessions.json');
+// sha256(token) → { username, expires }. Only hashes are stored, so the file can't be used to sign in.
+const sessions = new Map((() => { try { return Object.entries(JSON.parse(fs.readFileSync(SESSIONS_FILE, 'utf8'))); } catch { return []; } })());
+let sessionSave = null;
+function saveSessions() {
+  clearTimeout(sessionSave);
+  sessionSave = setTimeout(() => {
+    try { fs.writeFileSync(SESSIONS_FILE, JSON.stringify(Object.fromEntries(sessions)), { mode: 0o600 }); } catch (e) { log('manager', `Couldn't save sign-ins: ${e.message}`); }
+  }, 200);
+}
 const COOKIE = 'me_session';
 const USERNAME_RE = /^[a-z0-9][a-z0-9._-]{1,31}$/i;
 
@@ -767,6 +786,7 @@ function readCookie(req, name) {
 function newSession(res, username) {
   const token = randomBytes(32).toString('base64url');
   sessions.set(shaHex(token), { username, expires: Date.now() + SESSION_MS });
+  saveSessions();
   res.setHeader('Set-Cookie', `${COOKIE}=${token}; HttpOnly; SameSite=Lax; Path=/; Max-Age=${SESSION_MS / 1000}`);
 }
 function sessionUser(req) {
@@ -776,7 +796,7 @@ function sessionUser(req) {
   if (!s || s.expires < Date.now() || !findUser(s.username)) return null;
   return s.username;
 }
-setInterval(() => { for (const [k, v] of sessions) if (v.expires < Date.now()) sessions.delete(k); }, 3600_000).unref();
+setInterval(() => { for (const [k, v] of sessions) if (v.expires < Date.now()) sessions.delete(k); saveSessions(); }, 3600_000).unref();
 
 const attempts = new Map();
 function throttled(ip) { const a = attempts.get(ip); return a && Date.now() - a.first < 10 * 60_000 && a.n >= 10; }
@@ -1024,6 +1044,45 @@ async function handleTraining(req, url, send) {
   send(405, { error: 'Method not allowed' }); return true;
 }
 
+// ---------------------------------------------------------------------------
+// System RAM + the service's memory limit. Running out of RAM is what gets the
+// whole engine killed (and restarted by systemd), so we watch it closely.
+// ---------------------------------------------------------------------------
+function readFile(p) { try { return fs.readFileSync(p, 'utf8').trim(); } catch { return null; } }
+function cgroupDir() {
+  const line = (readFile('/proc/self/cgroup') || '').split('\n').find((l) => l.startsWith('0::'));
+  return line ? path.join('/sys/fs/cgroup', line.slice(3)) : null;
+}
+function memoryInfo() {
+  const info = { totalMB: Math.round(os.totalmem() / 1048576), availableMB: Math.round(os.freemem() / 1048576), limitMB: null, usedByServiceMB: null, oomKills: 0 };
+  const mi = readFile('/proc/meminfo');
+  const avail = mi && /MemAvailable:\s+(\d+)/.exec(mi);
+  if (avail) info.availableMB = Math.round(Number(avail[1]) / 1024);
+  const cg = cgroupDir();
+  if (cg) {
+    const max = readFile(path.join(cg, 'memory.max'));
+    if (max && max !== 'max') info.limitMB = Math.round(Number(max) / 1048576);
+    const cur = readFile(path.join(cg, 'memory.current'));
+    if (cur) info.usedByServiceMB = Math.round(Number(cur) / 1048576);
+    const ev = readFile(path.join(cg, 'memory.events'));
+    const k = ev && /oom_kill (\d+)/.exec(ev);
+    if (k) info.oomKills = Number(k[1]);
+  }
+  return info;
+}
+
+// Did the last run end without a clean shutdown (killed, crashed)? A heartbeat file tells us.
+const ALIVE_FILE = path.join(DATA, 'alive.json');
+let lastUnexpectedExit = null;
+{
+  const prev = (() => { try { return JSON.parse(fs.readFileSync(ALIVE_FILE, 'utf8')); } catch { return null; } })();
+  if (prev) lastUnexpectedExit = { at: prev.t, availableMB: prev.availableMB, generating: prev.generating, version: prev.version };
+}
+function heartbeat() {
+  const m = memoryInfo();
+  try { fs.writeFileSync(ALIVE_FILE, JSON.stringify({ t: Date.now(), pid: process.pid, version: VERSION, availableMB: m.availableMB, generating: procs.api.status === 'running' })); } catch { /* ignore */ }
+}
+
 const procView = (p) => ({
   status: p.status, pid: p.pid ?? null, port: portOf(p), startedAt: p.child ? p.startedAt : null,
   restarts: p.restarts, lastError: p.lastError ?? null, restartPending: Boolean(p.restartTimer),
@@ -1046,6 +1105,9 @@ async function status() {
     ui: procView(procs.ui),
     img: { ...procView(procs.img), loaded: imageInfo.loaded, loading: imageInfo.loading, device: imageInfo.device, lowVram: imageInfo.lowVram },
     oomAt: lastOom || null,
+    ramKillAt: lastRamKill || null,
+    memory: memoryInfo(),
+    lastUnexpectedExit,
     training: (() => { const a = activeTraining(); return a ? { id: a.id, name: a.name, status: a.status, stage: a.stage, progress: a.progress } : null; })(),
     imageJobs: { queued: imageQueue.filter((j) => j.status === 'queued').length, running: imageQueue.some((j) => j.status === 'running') },
     config: {
@@ -1194,7 +1256,7 @@ const server = http.createServer(async (req, res) => {
     }
     if (url.pathname === '/auth/logout' && req.method === 'POST') {
       const t = readCookie(req, COOKIE);
-      if (t) sessions.delete(shaHex(t));
+      if (t) { sessions.delete(shaHex(t)); saveSessions(); }
       res.setHeader('Set-Cookie', `${COOKIE}=; HttpOnly; SameSite=Lax; Path=/; Max-Age=0`);
       return send(200, { ok: true });
     }
@@ -1224,6 +1286,7 @@ const server = http.createServer(async (req, res) => {
       if (who.username && u.username === who.username) return send(400, { error: 'You can\'t remove your own account' });
       state.users = state.users.filter((x) => x !== u);
       for (const [k, v] of sessions) if (v.username === u.username) sessions.delete(k);
+      saveSessions();
       saveState();
       log('manager', `Removed engine account “${u.username}”`);
       return send(200, { ok: true });
@@ -1269,6 +1332,15 @@ server.listen(PORT, HOST, () => {
   }
   console.log(`Engine token: ${state.token}   (only needed for scripts or older Mirai Music; sign in with your username instead)`);
   log('manager', `Mirai Engine ${VERSION} started (${process.platform})`);
+  if (lastUnexpectedExit) {
+    log('manager', `⚠ The engine stopped unexpectedly around ${new Date(lastUnexpectedExit.at).toLocaleString()}` +
+      (lastUnexpectedExit.availableMB != null ? ` (only ${(lastUnexpectedExit.availableMB / 1024).toFixed(1)} GB RAM free just before)` : '') +
+      '. This is usually the system running out of RAM. See the RAM notice on the dashboard.');
+  }
+  const m = memoryInfo();
+  log('manager', `RAM: ${(m.availableMB / 1024).toFixed(1)} of ${(m.totalMB / 1024).toFixed(1)} GB free` + (m.limitMB ? ` · service memory limit ${(m.limitMB / 1024).toFixed(1)} GB` : ''));
+  heartbeat();
+  setInterval(heartbeat, 5000).unref();
   if (state.autoStart && isInstalled() && state.installedBackend !== effectiveBackend()) {
     log('manager', `Not auto-starting: ACE-Step is installed for ${state.installedBackend} but this machine needs ${effectiveBackend()}. Use Reinstall.`);
   } else if (state.autoStart && isInstalled()) {
@@ -1279,7 +1351,13 @@ server.listen(PORT, HOST, () => {
 async function shutdown() {
   log('manager', 'Shutting down');
   await Promise.all([stop(procs.api), stop(procs.ui), stop(procs.img)]);
+  try { fs.rmSync(ALIVE_FILE, { force: true }); } catch { /* ignore */ }
+  clearTimeout(sessionSave);
+  try { fs.writeFileSync(SESSIONS_FILE, JSON.stringify(Object.fromEntries(sessions)), { mode: 0o600 }); } catch { /* ignore */ }
   process.exit(0);
 }
+// A bug in one request must never take the whole engine (and the model) down.
+process.on('uncaughtException', (err) => { log('manager', `Internal error (kept running): ${err.stack || err.message}`); console.error(err); });
+process.on('unhandledRejection', (err) => { log('manager', `Internal error (kept running): ${err?.stack || err}`); console.error(err); });
 process.on('SIGINT', shutdown);
 process.on('SIGTERM', shutdown);

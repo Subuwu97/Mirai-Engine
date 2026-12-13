@@ -80,6 +80,28 @@ Mirai Music's **Cover Studio** asks the engine for artwork. The engine runs a sm
 
 The dashboard warns when your chosen models probably won't fit. If ACE-Step does run out of memory, a notice explains the fix. For a **12 GB card**, use `acestep-v15-turbo` (or `sft`), LM `0.6B` or `1.7B`, **no second audio model**, and Save memory. XL models need 16 GB+ in practice. The cover-art model shares the GPU too, so don't make covers while making songs on small cards.
 
+## If the engine restarts while generating (RAM) 🧯
+
+If the dashboard disconnects mid-song and the model is off afterwards, the system ran out of **RAM** (not VRAM), and Linux killed the process. Under systemd (Hexaris), the default `OOMPolicy=stop` then restarts the **whole** service. Since 0.5.2:
+- sign-ins survive restarts (stored hashed in `engine-data/sessions.json`)
+- the model process is marked as the one to kill first, so the engine itself stays up and restarts the model
+- the dashboard shows RAM free, any service memory limit, and why the last run ended
+
+On Hexaris, add these lines to the same drop-in you made for the GPU so a killed model doesn't take the engine with it, and so the service isn't capped:
+
+```bash
+sudo tee -a /etc/systemd/system/hexaris-node-mirai-engine.service.d/gpu.conf >/dev/null <<'CONF'
+OOMPolicy=continue
+MemoryMax=infinity
+MemoryHigh=infinity
+CONF
+sudo systemctl daemon-reload && sudo systemctl restart hexaris-node-mirai-engine
+```
+
+Check what happened last time: `journalctl -u hexaris-node-mirai-engine -n 80` and `sudo dmesg -T | grep -i -E "oom|killed process"`.
+
+How much RAM the model needs: about 8–10 GB with turbo + LM 0.6B, and more with **Save memory** (models wait in RAM) or bigger LMs. With 16 GB total, use GPU memory **Auto**, LM 0.6B, and keep the cover-art model unloaded. Adding swap (8–16 GB) also prevents hard kills.
+
 ## Style training (LoRA) 🧬
 
 Mirai Music's **My styles** tab trains a LoRA on your own songs here. Each job:

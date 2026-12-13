@@ -165,6 +165,7 @@
         <div class="small muted" id="apiLine"></div>
         <div id="trainBox" class="note info hidden"></div>
         <div id="oomBox" class="note warn hidden"></div>
+        <div id="ramBox" class="note warn hidden"></div>
         <div class="row">
           <button class="btn primary" id="startBtn">▶ Start</button>
           <button class="btn hidden" id="restartBtn">↻ Restart</button>
@@ -488,6 +489,21 @@
     const oomRecent = st.oomAt && Date.now() - st.oomAt < 30 * 60_000;
     show($('oomBox'), oomRecent);
     if (oomRecent) $('oomBox').innerHTML = '⚠ <b>The GPU ran out of memory.</b> The models you picked don\'t fit together. Under Model settings: pick <b>acestep-v15-turbo</b>, LM <b>0.6B</b>, <b>no second audio model</b>, and GPU memory <b>Save memory</b>. Then restart the model.' + (st.img && st.img.loaded ? ' The cover-art model is loaded on this GPU too, so stop it while making songs.' : '');
+
+    // System RAM: running out gets the engine killed and restarted (and signs you out on old versions)
+    const mem = st.memory || {}, crash = st.lastUnexpectedExit;
+    const ramRecent = (st.ramKillAt && Date.now() - st.ramKillAt < 60 * 60_000) || (crash && Date.now() - crash.at < 60 * 60_000);
+    const lowNow = mem.availableMB != null && mem.availableMB < 2048;
+    const limitTight = mem.limitMB && mem.limitMB < 16384;
+    show($('ramBox'), ramRecent || lowNow || limitTight);
+    if (ramRecent || lowNow || limitTight) {
+      const gb = (mb) => (mb / 1024).toFixed(1) + ' GB';
+      $('ramBox').innerHTML = '⚠ <b>' + (ramRecent ? (st.ramKillAt ? 'The model was killed because the system ran out of RAM.' : 'The engine was stopped unexpectedly (probably out of RAM) at ' + new Date(crash.at).toLocaleTimeString() + '.') : 'RAM is running low.') + '</b> ' +
+        'RAM free: ' + gb(mem.availableMB) + ' of ' + gb(mem.totalMB) + (mem.limitMB ? ' · <b>this service is limited to ' + gb(mem.limitMB) + '</b>' : '') + (mem.usedByServiceMB ? ' · engine using ' + gb(mem.usedByServiceMB) : '') + '. ' +
+        (limitTight ? 'Raise the limit with the systemd drop-in in the README (<code>MemoryMax=infinity</code>). ' : '') +
+        ((st.config.env.MIRAI_MEMORY || 'auto') === 'save' ? '“Save memory” keeps models in RAM. If RAM is the problem, switch GPU memory back to <b>Auto</b> with LM 0.6B. ' : '') +
+        'Make sure the cover-art model isn\'t loaded at the same time, and close other big apps on this server.';
+    }
 
     // Style training (started from Mirai Music)
     const tr = st.training;
