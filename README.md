@@ -71,6 +71,21 @@ Mirai Music's **Cover Studio** asks the engine for artwork. The engine runs a sm
 - **Default model:** `cagliostrolab/animagine-xl-4.0`, anime-focused and licensed under CreativeML Open RAIL++-M, which permits commercial use. Alternatives are SDXL 1.0 or any Hugging Face model in diffusers format.
 - **Install** adds `diffusers`, `accelerate` and `safetensors` (also re-added after an Update). The server listens on 127.0.0.1 only; Mirai Music reaches it through the engine's signed-in API (`POST /image/generate`, `GET /image/jobs/:id`).
 
+## Style training (LoRA) 🧬
+
+Mirai Music's **My styles** tab trains a LoRA on your own songs here. Each job:
+
+1. receives the songs plus side files (`.caption.txt` style tags, `.lyrics.txt`, `.json` BPM/key/language) into `ACE-Step-1.5/mirai_styles/<id>/audio/`. ACE-Step only accepts paths inside its own folder.
+2. runs ACE-Step's `/v1/dataset/scan` → `/v1/dataset/preprocess_async` → `/v1/training/start`, and polls progress, loss and ETA.
+3. keeps the adapter in `mirai_styles/<id>/lora/final` (or the newest checkpoint if stopped early) and deletes the encoded tensors to free disk.
+
+Notes:
+- The **music model must be running** (training uses it), and song generation pauses while training. One job trains at a time; others queue.
+- Expect roughly 30 minutes to a few hours on a 12–24 GB GPU, depending on epochs and song count. 8–20 songs that sound alike work best.
+- On AMD, training runs through the same ROCm PyTorch. It works on RDNA2/3, but slower than NVIDIA.
+- API (token or dashboard session): `GET/POST /train/jobs`, `PUT /train/jobs/:id/file?name=`, `POST /train/jobs/:id/start|stop`, `GET/DELETE /train/jobs/:id`.
+- If the engine restarts mid-training, the job is marked failed. Retry it from Mirai Music.
+
 ## Options (`.env` or environment)
 
 | Variable | Default | |

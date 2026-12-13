@@ -163,6 +163,7 @@
         <div class="head"><h3>🎵 Music model</h3><span id="apiPill" class="pill">…</span></div>
         <div class="big" id="apiModel">—</div>
         <div class="small muted" id="apiLine"></div>
+        <div id="trainBox" class="note info hidden"></div>
         <div class="row">
           <button class="btn primary" id="startBtn">▶ Start</button>
           <button class="btn hidden" id="restartBtn">↻ Restart</button>
@@ -473,6 +474,11 @@
     // welcome
     show($('welcome'), !st.installed || api.status === 'stopped');
     $('aceAddr').textContent = 'http://' + host + ':' + (env.ACESTEP_API_PORT || 8001);
+
+    // Style training (started from Mirai Music)
+    const tr = st.training;
+    show($('trainBox'), Boolean(tr));
+    if (tr) $('trainBox').innerHTML = '🧬 Training style <b>' + esc(tr.name) + '</b>: ' + esc(tr.stage || tr.status) + ' · ' + Math.round((tr.progress || 0) * 100) + '%';
 
     // GPU
     if (st.gpu && st.gpu.available) {

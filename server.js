@@ -10,7 +10,7 @@ import { spawn, execFile } from 'node:child_process';
 import { randomBytes, timingSafeEqual, scryptSync, createHash } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 
-const VERSION = '0.4.0';
+const VERSION = '0.5.0';
 const IS_WIN = process.platform === 'win32';
 // Hosting platforms (Hexaris, Docker panels…) hand the app its port in PORT — that has to win.
 const PORT = Number(process.env.PORT || process.env.ENGINE_PORT || 8010);
@@ -781,6 +781,229 @@ async function readJson(req) {
   try { return JSON.parse(body); } catch { throw httpError(400, 'Invalid JSON'); }
 }
 
+
+// ---------------------------------------------------------------------------
+// Style training (LoRA). Mirai Music uploads songs + captions; we drive
+// ACE-Step's own dataset → preprocess → train endpoints. Everything lives
+// under ACE_DIR/mirai_styles/<id>/ because ACE-Step only accepts paths
+// inside its own folder.
+// ---------------------------------------------------------------------------
+const STYLES_DIR = path.join(ACE_DIR, 'mirai_styles');
+const TRAIN_FILE = path.join(DATA, 'training.json');
+const AUDIO_EXT = new Set(['.wav', '.mp3', '.flac', '.ogg', '.opus']);
+let trainJobs = [];
+try { trainJobs = JSON.parse(fs.readFileSync(TRAIN_FILE, 'utf8')); } catch { /* none yet */ }
+for (const j of trainJobs) if (['queued', 'scanning', 'preprocessing', 'training'].includes(j.status)) { j.status = 'failed'; j.error = 'The engine restarted during training. Start it again'; }
+const saveTrain = () => { try { fs.writeFileSync(TRAIN_FILE, JSON.stringify(trainJobs, null, 1)); } catch (e) { log('manager', `Couldn't save training state: ${e.message}`); } };
+const jobDir = (j) => path.join(STYLES_DIR, j.id);
+const trainView = (j) => ({
+  id: j.id, name: j.name, trigger: j.trigger, status: j.status, stage: j.stage, progress: j.progress ?? 0, epoch: j.epoch ?? 0, epochs: j.settings.epochs,
+  step: j.step ?? 0, loss: j.loss ?? null, lossHistory: j.lossHistory || [], eta: j.eta ?? null, error: j.error || null, loraPath: j.loraPath || null, files: j.files.map((f) => ({ name: f.name, uploaded: f.uploaded })),
+  settings: j.settings, createdAt: j.createdAt, startedAt: j.startedAt, finishedAt: j.finishedAt,
+});
+const activeTraining = () => trainJobs.find((j) => ['queued', 'scanning', 'preprocessing', 'training'].includes(j.status));
+
+async function aceApi(method, p, body) {
+  const key = state.env.ACESTEP_API_KEY;
+  const res = await fetch(`http://127.0.0.1:${portOf(procs.api)}${p}`, {
+    method, headers: { 'Content-Type': 'application/json', ...(key ? { Authorization: `Bearer ${key}` } : {}) },
+    body: body ? JSON.stringify(body) : undefined, signal: AbortSignal.timeout(120_000),
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok || (data.code && data.code !== 200)) throw new Error(data.error || data.detail || `ACE-Step ${p} answered HTTP ${res.status}`);
+  return data.data ?? data;
+}
+
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+async function runTraining(j) {
+  const dir = jobDir(j);
+  const set = (patch) => { Object.assign(j, patch); saveTrain(); };
+  try {
+    if (!procs.api.child || procs.api.status !== 'running') throw new Error('Start the music model (ACE-Step API) first. Training uses it');
+    if (!j.files.some((f) => f.uploaded)) throw new Error('No songs were uploaded');
+    set({ status: 'scanning', stage: 'Reading your songs', progress: 0.02, startedAt: Date.now(), error: null });
+    log('manager', `Style “${j.name}”: scanning ${j.files.length} song(s)`);
+    const scan = await aceApi('POST', '/v1/dataset/scan', {
+      audio_dir: path.join(dir, 'audio'), dataset_name: `mirai_${j.id}`,
+      custom_tag: j.trigger, tag_position: 'prepend', all_instrumental: Boolean(j.settings.instrumental),
+    });
+    const labeled = (scan.samples || []).filter((x) => x.labeled !== false).length;
+    log('manager', `Style “${j.name}”: ${scan.num_samples} sample(s), ${labeled} with captions`);
+    if (j.stopRequested) throw Object.assign(new Error('Stopped'), { stopped: true });
+
+    set({ status: 'preprocessing', stage: 'Encoding audio for training', progress: 0.05 });
+    const pre = await aceApi('POST', '/v1/dataset/preprocess_async', { output_dir: path.join(dir, 'tensors'), skip_existing: false });
+    if (!pre.task_id) throw new Error(pre.message || 'Preprocessing did not start');
+    for (;;) {
+      await sleep(2000);
+      if (j.stopRequested) throw Object.assign(new Error('Stopped'), { stopped: true });
+      const st = await aceApi('GET', `/v1/dataset/preprocess_status/${pre.task_id}`);
+      const m = /(\d+)\s*\/\s*(\d+)/.exec(st.progress || '');
+      if (m) set({ progress: 0.05 + 0.1 * (Number(m[1]) / Number(m[2])), stage: `Encoding audio (${m[1]}/${m[2]})` });
+      if (st.status === 'completed') break;
+      if (st.status === 'failed') throw new Error(st.error || st.progress || 'Preprocessing failed');
+    }
+
+    const s = j.settings;
+    set({ status: 'training', stage: 'Training', progress: 0.15, lossHistory: [] });
+    log('manager', `Style “${j.name}”: training ${s.epochs} epochs (rank ${s.rank}, lr ${s.learningRate})`);
+    await aceApi('POST', '/v1/training/start', {
+      tensor_dir: path.join(dir, 'tensors'), lora_output_dir: path.join(dir, 'lora'),
+      lora_rank: s.rank, lora_alpha: s.rank * 2, lora_dropout: 0.1, learning_rate: s.learningRate,
+      train_epochs: s.epochs, train_batch_size: 1, gradient_accumulation: 4,
+      save_every_n_epochs: Math.max(1, Math.round(s.epochs / 4)), training_shift: 3.0, training_seed: 42,
+      gradient_checkpointing: true,
+    });
+    let seenTraining = false;
+    for (;;) {
+      await sleep(3000);
+      if (j.stopRequested && !j.stopSent) { j.stopSent = true; aceApi('POST', '/v1/training/stop').catch(() => {}); }
+      const st = await aceApi('GET', '/v1/training/status');
+      if (st.is_training) seenTraining = true;
+      const hist = (st.loss_history || []);
+      const lossHistory = hist.length > 200 ? hist.filter((_, i) => i % Math.ceil(hist.length / 200) === 0) : hist;
+      const epoch = Number(st.current_epoch || 0);
+      set({
+        epoch, step: st.current_step || 0, loss: st.current_loss ?? null, eta: st.estimated_time_remaining || null,
+        stage: st.status || 'Training', progress: 0.15 + 0.85 * Math.min(1, epoch / s.epochs),
+        lossHistory: lossHistory.map((h) => (Array.isArray(h) ? h[1] : typeof h === 'object' ? h.loss : h)).filter((x) => typeof x === 'number'),
+      });
+      if (seenTraining && !st.is_training) {
+        if (st.error) throw new Error(st.error);
+        break;
+      }
+      if (!seenTraining && st.error) throw new Error(st.error);
+    }
+    if (j.stopRequested) throw Object.assign(new Error('Stopped'), { stopped: true });
+
+    // The adapter: lora/final, or the newest checkpoint if training stopped early.
+    let lora = path.join(dir, 'lora', 'final');
+    if (!fs.existsSync(lora)) {
+      const ck = path.join(dir, 'lora', 'checkpoints');
+      const all = fs.existsSync(ck) ? fs.readdirSync(ck).map((n) => path.join(ck, n)).filter((p) => fs.statSync(p).isDirectory()) : [];
+      all.sort((a, b) => fs.statSync(b).mtimeMs - fs.statSync(a).mtimeMs);
+      lora = all[0];
+    }
+    if (!lora) throw new Error('Training finished but no LoRA was saved');
+    // Free the disk: the encoded tensors are only needed for training.
+    fs.rm(path.join(dir, 'tensors'), { recursive: true, force: true }, () => {});
+    set({ status: 'done', stage: 'Ready', progress: 1, loraPath: lora, finishedAt: Date.now() });
+    log('manager', `Style “${j.name}” is ready: ${lora}`);
+  } catch (err) {
+    const stopped = err.stopped || j.stopRequested;
+    set({ status: stopped ? 'stopped' : 'failed', stage: stopped ? 'Stopped' : 'Failed', error: stopped ? null : err.message, finishedAt: Date.now() });
+    log('manager', `Style “${j.name}” ${stopped ? 'stopped' : `failed: ${err.message}`}`);
+  } finally {
+    delete j.stopRequested; delete j.stopSent; saveTrain();
+    const next = trainJobs.find((x) => x.status === 'queued');
+    if (next) runTraining(next);
+  }
+}
+
+function startTraining(j) {
+  if (activeTraining()) { j.status = 'queued'; j.stage = 'Waiting for the current training to finish'; saveTrain(); return; }
+  j.status = 'queued'; saveTrain();
+  runTraining(j);
+}
+
+const cleanName = (n) => {
+  const base = path.basename(String(n || '')).replace(/[^\p{L}\p{N} ._()-]/gu, '').trim();
+  const ext = path.extname(base).toLowerCase();
+  if (!base || !AUDIO_EXT.has(ext)) throw httpError(400, 'Use .wav, .mp3, .flac, .ogg or .opus files');
+  return base;
+};
+
+async function handleTraining(req, url, send) {
+  const m = url.pathname.match(/^\/train\/jobs(?:\/([a-f0-9]{12}))?(?:\/(file|start|stop))?$/);
+  if (!m) return false;
+  const [, id, action] = m;
+  const j = id ? trainJobs.find((x) => x.id === id) : null;
+  if (id && !j) { send(404, { error: 'No such training job' }); return true; }
+
+  if (!id && req.method === 'GET') { send(200, { jobs: trainJobs.map(trainView), active: activeTraining()?.id || null }); return true; }
+
+  if (!id && req.method === 'POST') {
+    if (!isInstalled()) throw httpError(400, 'Install ACE-Step on the engine first');
+    const b = await readJson(req);
+    const name = String(b.name || '').trim().slice(0, 60);
+    if (!name) throw httpError(400, 'Name the style');
+    const files = (Array.isArray(b.files) ? b.files : []).slice(0, 200);
+    if (!files.length) throw httpError(400, 'Add at least one song');
+    const clamp = (v, lo, hi, d) => { const n = Number(v); return Number.isFinite(n) ? Math.min(hi, Math.max(lo, n)) : d; };
+    const nj = {
+      id: randomBytes(6).toString('hex'), name,
+      trigger: String(b.trigger || '').trim().slice(0, 40) || name.toLowerCase().replace(/[^\p{L}\p{N}]+/gu, '_'),
+      status: 'uploading', stage: 'Waiting for songs', progress: 0, files: [], createdAt: Date.now(),
+      settings: {
+        epochs: Math.round(clamp(b.epochs, 1, 1000, 100)), rank: [8, 16, 32, 64, 128].includes(Number(b.rank)) ? Number(b.rank) : 64,
+        learningRate: clamp(b.learningRate, 1e-6, 1e-2, 1e-4), instrumental: Boolean(b.instrumental),
+      },
+    };
+    const audio = path.join(jobDir(nj), 'audio');
+    await fsp.mkdir(audio, { recursive: true });
+    const used = new Set();
+    for (const f of files) {
+      let name = cleanName(f.name);
+      while (used.has(name.toLowerCase())) name = name.replace(/(\.\w+)$/, '_$1');
+      used.add(name.toLowerCase());
+      const base = path.join(audio, name.slice(0, -path.extname(name).length));
+      if (f.caption) await fsp.writeFile(`${base}.caption.txt`, String(f.caption));
+      if (f.lyrics && !b.instrumental) await fsp.writeFile(`${base}.lyrics.txt`, String(f.lyrics));
+      const meta = {};
+      for (const k of ['bpm', 'keyscale', 'timesignature', 'language']) if (f[k]) meta[k] = f[k];
+      if (Object.keys(meta).length) await fsp.writeFile(`${base}.json`, JSON.stringify(meta));
+      nj.files.push({ name, original: String(f.name), uploaded: false });
+    }
+    trainJobs.unshift(nj);
+    saveTrain();
+    log('manager', `New style “${nj.name}” (${nj.files.length} song(s))`);
+    send(201, trainView(nj)); return true;
+  }
+
+  if (id && action === 'file' && req.method === 'PUT') {
+    if (j.status !== 'uploading') throw httpError(409, 'This job is not accepting songs anymore');
+    const f = j.files.find((x) => x.original === url.searchParams.get('name') || x.name === url.searchParams.get('name'));
+    if (!f) throw httpError(400, 'That file was not listed when the job was created');
+    const out = path.join(jobDir(j), 'audio', f.name);
+    let size = 0;
+    await new Promise((resolve, reject) => {
+      const w = fs.createWriteStream(out);
+      req.on('data', (c) => { size += c.length; if (size > 300 * 1024 * 1024) { req.destroy(); w.destroy(); reject(httpError(413, 'Song too large')); } });
+      req.pipe(w); w.on('finish', resolve); w.on('error', reject); req.on('error', reject);
+    });
+    f.uploaded = true; f.bytes = size;
+    j.stage = `Received ${j.files.filter((x) => x.uploaded).length}/${j.files.length} songs`;
+    saveTrain();
+    send(200, { ok: true, bytes: size }); return true;
+  }
+
+  if (id && action === 'start' && req.method === 'POST') {
+    if (['queued', 'scanning', 'preprocessing', 'training'].includes(j.status)) throw httpError(409, 'Already training');
+    if (j.status === 'done') throw httpError(409, 'This style is already trained');
+    startTraining(j);
+    send(200, trainView(j)); return true;
+  }
+
+  if (id && action === 'stop' && req.method === 'POST') {
+    if (j.status === 'queued' && activeTraining() !== j) { j.status = 'stopped'; j.stage = 'Stopped'; saveTrain(); }
+    else j.stopRequested = true;
+    send(200, trainView(j)); return true;
+  }
+
+  if (id && !action && req.method === 'GET') { send(200, trainView(j)); return true; }
+
+  if (id && !action && req.method === 'DELETE') {
+    if (['scanning', 'preprocessing', 'training'].includes(j.status)) throw httpError(409, 'Stop the training first');
+    trainJobs = trainJobs.filter((x) => x !== j);
+    saveTrain();
+    await fsp.rm(jobDir(j), { recursive: true, force: true });
+    log('manager', `Deleted style “${j.name}”`);
+    send(200, { ok: true }); return true;
+  }
+  send(405, { error: 'Method not allowed' }); return true;
+}
+
 const procView = (p) => ({
   status: p.status, pid: p.pid ?? null, port: portOf(p), startedAt: p.child ? p.startedAt : null,
   restarts: p.restarts, lastError: p.lastError ?? null, restartPending: Boolean(p.restartTimer),
@@ -802,6 +1025,7 @@ async function status() {
     api: procView(procs.api),
     ui: procView(procs.ui),
     img: { ...procView(procs.img), loaded: imageInfo.loaded, loading: imageInfo.loading, device: imageInfo.device, lowVram: imageInfo.lowVram },
+    training: (() => { const a = activeTraining(); return a ? { id: a.id, name: a.name, status: a.status, stage: a.stage, progress: a.progress } : null; })(),
     imageJobs: { queued: imageQueue.filter((j) => j.status === 'queued').length, running: imageQueue.some((j) => j.status === 'running') },
     config: {
       autoStart: state.autoStart,
@@ -904,7 +1128,7 @@ const routes = {
 const server = http.createServer(async (req, res) => {
   const url = new URL(req.url, 'http://x');
   const send = (code, obj) => {
-    res.writeHead(code, { 'Content-Type': 'application/json', 'Access-Control-Allow-Origin': '*', 'Access-Control-Allow-Headers': 'Authorization, Content-Type', 'Access-Control-Allow-Methods': 'GET, POST, PUT, OPTIONS' });
+    res.writeHead(code, { 'Content-Type': 'application/json', 'Access-Control-Allow-Origin': '*', 'Access-Control-Allow-Headers': 'Authorization, Content-Type', 'Access-Control-Allow-Methods': 'GET, POST, PUT, DELETE, OPTIONS' });
     res.end(JSON.stringify(obj));
   };
   if (req.method === 'OPTIONS') return send(204, {});
@@ -999,6 +1223,7 @@ const server = http.createServer(async (req, res) => {
       const position = j.status === 'queued' ? imageQueue.filter((x) => x.status === 'queued').indexOf(j) + 1 : 0;
       return send(200, { id: j.id, status: j.status, error: j.error || null, position, ...(j.status === 'done' ? j.result : {}) });
     }
+    if (url.pathname.startsWith('/train/') && await handleTraining(req, url, send)) return;
     if (url.pathname === '/token' && req.method === 'GET' && who.kind === 'session') {
       return send(200, { token: state.token }); // shown on request in the dashboard (advanced)
     }
