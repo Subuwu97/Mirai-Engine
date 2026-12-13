@@ -10,7 +10,7 @@ import { spawn, execFile } from 'node:child_process';
 import { randomBytes, timingSafeEqual, scryptSync, createHash } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 
-const VERSION = '0.7.2';
+const VERSION = '0.7.3';
 const IS_WIN = process.platform === 'win32';
 // Hosting platforms (Hexaris, Docker panels…) hand the app its port in PORT — that has to win.
 const PORT = Number(process.env.PORT || process.env.ENGINE_PORT || 8010);
@@ -560,6 +560,8 @@ function processEnv(p) {
   Object.assign(env, memoryEnv());
   env.PYTHONPATH = [PYHOOKS_DIR, env.PYTHONPATH].filter(Boolean).join(path.delimiter);
   if (fs.existsSync(path.join(FFMPEG_DIR, 'ffmpeg'))) env.PATH = [FFMPEG_DIR, env.PATH].filter(Boolean).join(path.delimiter);
+  // torchaudio.save needs torchcodec on recent versions (missing on ROCm): fall back to soundfile (pyhooks/sitecustomize.py)
+  if (p.name === 'api' || p.name === 'ui') env.MIRAI_SAFE_AUDIO_SAVE = '1';
   // Never let the model take every CPU core: leave room for the OS, Hexaris and other apps.
   const threads = String(Math.max(1, Math.min(cpuBudget(), os.cpus().length - 2)));
   for (const k of ['OMP_NUM_THREADS', 'MKL_NUM_THREADS', 'OPENBLAS_NUM_THREADS', 'NUMEXPR_NUM_THREADS', 'TORCH_NUM_THREADS']) env[k] = threads;

@@ -130,6 +130,8 @@ How much RAM the model needs: about 8–10 GB with turbo + LM 0.6B, and more wit
 
 ACE-Step saves MP3 by running the `ffmpeg` program. If the machine has no ffmpeg, the save fails, and ACE-Step still reports the job as done, with no file. Since 0.7.2 the engine checks before starting the model. If ffmpeg is missing, it installs a private copy (`imageio-ffmpeg`) into ACE-Step's environment and puts it on the model's PATH. Mirai Music also retries such a song once in FLAC (which doesn't need ffmpeg) and converts it back to MP3. You can also just run `apt install ffmpeg` on the server.
 
+FLAC/WAV have the same problem in a different place: recent torchaudio needs the separate `torchcodec` package for `torchaudio.save`, which ROCm installs don't include. Since 0.7.3 the engine's Python hook (`pyhooks/sitecustomize.py`, `MIRAI_SAFE_AUDIO_SAVE=1`) falls back to `soundfile` (and ffmpeg for Opus/AAC) with the audio moved to the CPU, so every format saves.
+
 ## Style training (LoRA) 🧬
 
 Mirai Music's **My styles** tab trains a LoRA on your own songs here. Each job:

@@ -20,3 +20,56 @@ if os.environ.get("MIRAI_ATTN") == "safe":
         print("[mirai] Safe attention mode: fused attention kernels are off", flush=True)
     except Exception as exc:  # never block startup
         print(f"[mirai] Could not switch to safe attention: {exc}", flush=True)
+
+
+# MIRAI_SAFE_AUDIO_SAVE=1 (set by Mirai Engine for the model): recent torchaudio needs the
+# separate `torchcodec` package for torchaudio.save, which ROCm installs don't have, so
+# FLAC/WAV saves fail and jobs "finish" with no audio. Fall back to soundfile (and ffmpeg
+# for Opus/AAC), with the audio moved to the CPU first.
+if os.environ.get("MIRAI_SAFE_AUDIO_SAVE") == "1":
+    try:
+        import torchaudio
+
+        _orig_save = torchaudio.save
+        _warned = []
+
+        def _mirai_save(uri, src, sample_rate, *args, **kwargs):
+            try:
+                return _orig_save(uri, src, sample_rate, *args, **kwargs)
+            except Exception as exc:
+                import pathlib
+                import soundfile as sf
+
+                channels_first = kwargs.get("channels_first", args[0] if args else True)
+                t = src.detach().to("cpu").float()
+                if t.dim() == 1:
+                    t = t.unsqueeze(0 if channels_first else 1)
+                data = (t.transpose(0, 1) if channels_first else t).contiguous().numpy()  # -> [samples, channels]
+                path = str(uri)
+                ext = (kwargs.get("format") or pathlib.Path(path).suffix.lstrip(".") or "wav").lower()
+                if not _warned:
+                    _warned.append(1)
+                    print(f"[mirai] torchaudio.save failed ({str(exc).splitlines()[0][:120]}); saving with soundfile instead", flush=True)
+                if ext in ("flac", "wav", "ogg"):
+                    sf.write(path, data, int(sample_rate), format=ext.upper())
+                    return None
+                # Opus / AAC / M4A: write a WAV, then let ffmpeg encode it
+                import subprocess
+                import tempfile
+
+                with tempfile.NamedTemporaryFile(suffix=".wav", delete=False) as tmp:
+                    tmp_path = tmp.name
+                try:
+                    sf.write(tmp_path, data, int(sample_rate), format="WAV")
+                    subprocess.run(["ffmpeg", "-y", "-hide_banner", "-loglevel", "error", "-i", tmp_path, path], check=True, timeout=300)
+                finally:
+                    try:
+                        os.remove(tmp_path)
+                    except OSError:
+                        pass
+                return None
+
+        torchaudio.save = _mirai_save
+    except Exception as exc:  # torchaudio not installed in this environment: nothing to patch
+        if os.environ.get("MIRAI_HOOK_DEBUG"):
+            print(f"[mirai] audio save patch skipped: {exc}", flush=True)
