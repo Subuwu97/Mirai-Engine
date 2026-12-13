@@ -120,3 +120,59 @@ if os.environ.get("MIRAI_SAFE_AUDIO_SAVE") == "1":
         print(f"[mirai] Audio load/save fallbacks ready (torchaudio {getattr(torchaudio, '__version__', '?')})", flush=True)
     except Exception as exc:
         print(f"[mirai] Audio fallbacks NOT active: {exc}", flush=True)
+
+
+# ---------------------------------------------------------------------------
+# Small fixes for ACE-Step bugs, applied when its modules load (MIRAI_ACE_FIXES=1).
+# ---------------------------------------------------------------------------
+if os.environ.get("MIRAI_ACE_FIXES") == "1":
+    import importlib.abc
+    import sys
+
+    def _fix_context_latents(mod):
+        # Training prep: build_context_latents() glues `silence_latent` (often still in system RAM)
+        # to a mask created on the GPU -> "Expected all tensors to be on the same device".
+        orig = getattr(mod, "build_context_latents", None)
+        if orig is None:
+            return
+
+        def build_context_latents(silence_latent, latent_length, device, dtype, src_latents=None):
+            if hasattr(silence_latent, "to"):
+                silence_latent = silence_latent.to(device)
+            if src_latents is not None and hasattr(src_latents, "to"):
+                src_latents = src_latents.to(device)
+            return orig(silence_latent, latent_length, device, dtype, src_latents)
+
+        mod.build_context_latents = build_context_latents
+        print("[mirai] Fixed ACE-Step training prep (CPU/GPU mix-up in build_context_latents)", flush=True)
+
+    _POST_IMPORT = {
+        "acestep.training.dataset_builder_modules.preprocess_context": _fix_context_latents,
+    }
+
+    class _MiraiPostImport(importlib.abc.MetaPathFinder):
+        """Runs a fix right after a module loads, before anything imports names from it."""
+
+        def find_spec(self, name, path, target=None):
+            fix = _POST_IMPORT.get(name)
+            if fix is None:
+                return None
+            for finder in sys.meta_path:
+                if finder is self or not hasattr(finder, "find_spec"):
+                    continue
+                spec = finder.find_spec(name, path, target)
+                if spec is not None and spec.loader is not None and hasattr(spec.loader, "exec_module"):
+                    orig_exec = spec.loader.exec_module
+
+                    def exec_module(module, _orig=orig_exec, _fix=fix):
+                        _orig(module)
+                        try:
+                            _fix(module)
+                        except Exception as exc:  # never break ACE-Step
+                            print(f"[mirai] Fix for {module.__name__} failed: {exc}", flush=True)
+
+                    spec.loader.exec_module = exec_module
+                    return spec
+            return None
+
+    sys.meta_path.insert(0, _MiraiPostImport())

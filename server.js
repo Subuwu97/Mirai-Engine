@@ -10,7 +10,7 @@ import { spawn, execFile } from 'node:child_process';
 import { randomBytes, timingSafeEqual, scryptSync, createHash } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 
-const VERSION = '0.7.8';
+const VERSION = '0.7.9';
 const IS_WIN = process.platform === 'win32';
 // Hosting platforms (Hexaris, Docker panels…) hand the app its port in PORT — that has to win.
 const PORT = Number(process.env.PORT || process.env.ENGINE_PORT || 8010);
@@ -573,7 +573,7 @@ function processEnv(p) {
   env.PYTHONPATH = [PYHOOKS_DIR, env.PYTHONPATH].filter(Boolean).join(path.delimiter);
   if (fs.existsSync(path.join(FFMPEG_DIR, 'ffmpeg'))) env.PATH = [FFMPEG_DIR, env.PATH].filter(Boolean).join(path.delimiter);
   // torchaudio.save needs torchcodec on recent versions (missing on ROCm): fall back to soundfile (pyhooks/sitecustomize.py)
-  if (p.name === 'api' || p.name === 'ui') env.MIRAI_SAFE_AUDIO_SAVE = '1';
+  if (p.name === 'api' || p.name === 'ui') { env.MIRAI_SAFE_AUDIO_SAVE = '1'; env.MIRAI_ACE_FIXES = '1'; }
   // Never let the model take every CPU core: leave room for the OS, Hexaris and other apps.
   const threads = String(Math.max(1, Math.min(cpuBudget(), os.cpus().length - 2)));
   for (const k of ['OMP_NUM_THREADS', 'MKL_NUM_THREADS', 'OPENBLAS_NUM_THREADS', 'NUMEXPR_NUM_THREADS', 'TORCH_NUM_THREADS']) env[k] = threads;
@@ -1088,10 +1088,18 @@ const activeTraining = () => trainJobs.find((j) => ['queued', 'scanning', 'prepr
 
 async function aceApi(method, p, body, timeoutMs = 120_000) {
   const key = state.env.ACESTEP_API_KEY;
-  const res = await fetch(`http://127.0.0.1:${portOf(procs.api)}${p}`, {
-    method, headers: { 'Content-Type': 'application/json', ...(key ? { Authorization: `Bearer ${key}` } : {}) },
-    body: body ? JSON.stringify(body) : undefined, signal: AbortSignal.timeout(timeoutMs),
-  });
+  const from = logSeq;
+  let res;
+  try {
+    res = await fetch(`http://127.0.0.1:${portOf(procs.api)}${p}`, {
+      method, headers: { 'Content-Type': 'application/json', ...(key ? { Authorization: `Bearer ${key}` } : {}) },
+      body: body ? JSON.stringify(body) : undefined, signal: AbortSignal.timeout(timeoutMs),
+    });
+  } catch (err) {
+    // The model process usually died: give the exit reason a moment to arrive, then explain it.
+    await new Promise((r) => setTimeout(r, 2500));
+    throw new Error(modelDiedReason(from, err));
+  }
   const data = await res.json().catch(() => ({}));
   if (!res.ok || (data.code && data.code !== 200)) throw new Error(data.error || data.detail || `ACE-Step ${p} answered HTTP ${res.status}`);
   return data.data ?? data;
@@ -1128,6 +1136,20 @@ function explainPreprocessFailure(fromSeq) {
   else if (/out of memory/i.test(reason)) hint = oomHint(reason);
   else if (/torchcodec|load_with_torchcodec/i.test(reason)) hint = ' Loading audio still goes through torchcodec: restart the model so the fallback loads.';
   return (reason ? `Reason from ACE-Step: ${reason}.` : 'ACE-Step logged no reason.') + hint;
+}
+
+/** Why did the model stop answering? Exit signal, RAM guard, out-of-memory or the last error in its log. */
+function modelDiedReason(fromSeq, err) {
+  const recent = logs.filter((l) => l.n > fromSeq);
+  const ram = recent.find((l) => l.src === 'manager' && /RAM almost full|ran out of RAM|killed by the system/i.test(l.text));
+  const oom = [...recent].reverse().find((l) => l.src === 'api' && /out of memory/i.test(l.text));
+  const errLine = [...recent].reverse().find((l) => l.src === 'api' && /^\s*[\w.]*(Error|Exception)\b[:(]|Segmentation fault|core dumped|Killed/i.test(l.text));
+  const exit = procs.api.lastError;
+  if (ram) return `The model was stopped because the server ran out of RAM (${ram.text.replace(/^⚠\s*/, '').slice(0, 160)}). Training loads the whole model, which needs more RAM: close other apps, add swap, or set AMD precision to float16.`;
+  if (oom) return `The model ran out of GPU memory: ${oom.text.slice(0, 200)}${oomHint(oom.text)}`;
+  if (exit && /SIGKILL|137/.test(exit)) return `The model was killed (${exit}). That's almost always the server running out of RAM. Close other apps, add swap, or set AMD precision to float16.`;
+  if (errLine || exit) return `The model stopped${exit ? ` (${exit})` : ''}${errLine ? `: ${errLine.text.slice(0, 200)}` : ''}.`;
+  return `Lost contact with the model (${err.cause?.code || err.message}). See the engine log.`;
 }
 
 /** Wait until the ACE-Step API answers after a (re)start. */
