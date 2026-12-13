@@ -90,6 +90,14 @@ Mirai Music's **Cover Studio** asks the engine for artwork. The engine runs a sm
 
 **AMD precision:** ACE-Step runs the audio model in **float32** on AMD by default. That's safe, but it uses twice the memory, so even turbo needs about 9–10 GB. **float16** halves that. If songs come out silent or fail with NaN errors in float16, go back to float32.
 
+**Who is using the GPU?** If an out-of-memory error says most of the GPU is used "by another program", list everything holding the AMD GPU:
+
+```bash
+for p in /proc/[0-9]*; do sudo ls -l $p/fd 2>/dev/null | grep -q -E 'kfd|renderD' && echo "$(basename $p): $(tr '\0' ' ' < $p/cmdline | cut -c1-120)"; done
+```
+
+Before style training, the engine unloads the cover-art model and stops leftover model processes by itself.
+
 **Leftover processes:** if the engine was killed (RAM, crash), an old model process can survive and keep the GPU full, so even the smallest model then runs out. The engine now stops such leftovers before every start. **🧹 Free GPU memory** does it on demand, and the log names anything else using the GPU.
 
 For a **12 GB card**: `acestep-v15-turbo` (or `sft`), LM `0.6B`, no second audio model. XL needs 16 GB+ in practice. The cover-art model shares the GPU too.

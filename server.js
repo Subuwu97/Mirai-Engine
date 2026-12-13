@@ -10,7 +10,7 @@ import { spawn, execFile } from 'node:child_process';
 import { randomBytes, timingSafeEqual, scryptSync, createHash } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 
-const VERSION = '0.7.6';
+const VERSION = '0.7.7';
 const IS_WIN = process.platform === 'win32';
 // Hosting platforms (Hexaris, Docker panels…) hand the app its port in PORT — that has to win.
 const PORT = Number(process.env.PORT || process.env.ENGINE_PORT || 8010);
@@ -83,7 +83,7 @@ let logSeq = 0;
 function log(src, text) {
   for (const line of String(text).replace(/\r/g, '\n').split('\n')) {
     if (!line.trim()) continue;
-    if (src === 'api' && /out of memory|OutOfMemoryError|HIP error: out of memory/i.test(line)) { lastOom = Date.now(); onGpuOom(); }
+    if (src === 'api' && /out of memory|OutOfMemoryError|HIP error: out of memory/i.test(line)) { lastOom = Date.now(); if (/total capacity/.test(line)) lastOomText = line; onGpuOom(); }
     if (src === 'api' && /AudioSaver\].*(failed|Failed)|ffmpeg executable not found/.test(line)) logs.push({ n: ++logSeq, t: Date.now(), src: 'manager', text: '⚠ ACE-Step couldn\'t save the audio file (see the line above). For MP3 it needs ffmpeg. The engine installs a private copy on the next model start, or run apt install ffmpeg.' });
     logs.push({ n: ++logSeq, t: Date.now(), src, text: line.slice(0, 2000) });
   }
@@ -528,6 +528,7 @@ function memoryEnv() {
 
 // Out-of-memory errors from ACE-Step, surfaced on the dashboard with a fix.
 let lastOom = 0;
+let lastOomText = '';
 let oomStepAt = 0;
 /** GPU ran out: in Auto mode, move more of the model to RAM/CPU and restart it. */
 function onGpuOom() {
@@ -541,7 +542,7 @@ function onGpuOom() {
   // Auto only goes as far as "GPU + RAM". The CPU modes load the whole server and are only used when picked by hand.
   if (level >= 1) {
     oomStepAt = Date.now();
-    log('manager', '⚠ The GPU ran out of memory again, even with models waiting in RAM. Stopping the model instead of moving it to the CPU (that can overload the whole server). Pick a smaller model or LM 0.6B, or AMD precision float16.');
+    log('manager', '⚠ The GPU ran out of memory again, even with models waiting in RAM.' + (lastOomText ? oomHint(lastOomText) : '') + ' Stopping the model instead of moving it to the CPU (that can overload the whole server). Pick a smaller model or LM 0.6B, or AMD precision float16.');
     stop(procs.api).catch(() => {});
     return;
   }
@@ -1091,6 +1092,22 @@ async function aceApi(method, p, body, timeoutMs = 120_000) {
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
+/** From PyTorch's out-of-memory text, work out whether another program holds the GPU. */
+function oomHint(text) {
+  const num = (re) => { const m = re.exec(text); if (!m) return null; return Number(m[1]) * (/^g/i.test(m[2]) ? 1024 : 1); };
+  const total = num(/total capacity of ([\d.]+) (GiB|MiB)/i), free = num(/of which ([\d.]+) (GiB|MiB) is free/i);
+  const alloc = num(/([\d.]+) (GiB|MiB) is allocated by PyTorch/i) || 0, reserved = num(/([\d.]+) (GiB|MiB) is reserved by PyTorch/i) || 0;
+  if (total && free != null) {
+    const others = total - free - alloc - reserved;
+    if (others > 1536) {
+      const users = procTable().filter((t) => t.usesGpu && t.pid !== process.pid && !Object.values(procs).some((p) => p.pid === t.pid))
+        .map((t) => `${t.cmd.split(' ').slice(0, 3).join(' ').slice(0, 60)} (pid ${t.pid})`).slice(0, 4);
+      return ` ${(others / 1024).toFixed(1)} GB of the GPU is used by another program, not the model${users.length ? `: ${users.join(', ')}` : ' (one this engine can\'t see: check with rocm-smi --showpids or the command in the README)'}. Close it or click 🧹 Free GPU memory, then Start and Retry.`;
+    }
+  }
+  return ' The GPU ran out of memory while encoding the songs. Set AMD precision to float16 and use shorter songs (under 3 minutes), then Retry.';
+}
+
 /** Pull the real reason out of the model's log after preprocessing produced nothing. */
 function explainPreprocessFailure(fromSeq) {
   const lines = logs.filter((l) => l.n > fromSeq && l.src === 'api').map((l) => l.text);
@@ -1101,7 +1118,7 @@ function explainPreprocessFailure(fromSeq) {
   let hint = '';
   if (hookBad) hint = ` The audio fallback isn't active (${hookBad.text.replace(/^.*NOT active:\s*/, '').slice(0, 120)}).`;
   else if (!hookOk) hint = ' The model was started before the audio fallback existed: restart the model (Restart button) and Retry.';
-  else if (/out of memory/i.test(reason)) hint = ' The GPU ran out of memory while encoding: set AMD precision to float16, free the GPU, and Retry.';
+  else if (/out of memory/i.test(reason)) hint = oomHint(reason);
   else if (/torchcodec|load_with_torchcodec/i.test(reason)) hint = ' Loading audio still goes through torchcodec: restart the model so the fallback loads.';
   return (reason ? `Reason from ACE-Step: ${reason}.` : 'ACE-Step logged no reason.') + hint;
 }
@@ -1111,6 +1128,14 @@ async function runTraining(j) {
   const set = (patch) => { Object.assign(j, patch); saveTrain(); };
   try {
     if (!procs.api.child || procs.api.status !== 'running') throw new Error('Start the music model (ACE-Step API) first. Training uses it');
+    // Training needs the whole GPU: unload the cover-art model and stop leftover model processes from earlier runs.
+    if (procs.img.child) { log('manager', `Style “${j.name}”: stopping the cover-art model to free GPU memory for training`); await stop(procs.img); }
+    const left = leftoverModelProcs();
+    if (left.length) {
+      for (const t of left) { try { process.kill(t.pid, 'SIGKILL'); } catch { /* gone */ } }
+      log('manager', `Style “${j.name}”: stopped ${left.length} leftover model process(es) holding GPU memory (pid ${left.map((t) => t.pid).join(', ')})`);
+      await new Promise((r) => setTimeout(r, 2000));
+    }
     if (!j.files.some((f) => f.uploaded)) throw new Error('No songs were uploaded');
     // ACE-Step loads the music model lazily on the first song; its training routes don't, so load it now.
     const health = await aceApi('GET', '/health').catch(() => ({}));
