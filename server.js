@@ -10,7 +10,7 @@ import { spawn, execFile } from 'node:child_process';
 import { randomBytes, timingSafeEqual, scryptSync, createHash } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 
-const VERSION = '0.7.3';
+const VERSION = '0.7.4';
 const IS_WIN = process.platform === 'win32';
 // Hosting platforms (Hexaris, Docker panels…) hand the app its port in PORT — that has to win.
 const PORT = Number(process.env.PORT || process.env.ENGINE_PORT || 8010);
@@ -531,6 +531,10 @@ let lastOom = 0;
 let oomStepAt = 0;
 /** GPU ran out: in Auto mode, move more of the model to RAM/CPU and restart it. */
 function onGpuOom() {
+  if (activeTraining()) { // restarting would kill the training; the training job reports the error itself
+    if (Date.now() - oomStepAt > 20_000) { oomStepAt = Date.now(); log('manager', '⚠ The GPU ran out of memory during style training. Training needs more memory than making songs: try fewer songs, Detail Light/Medium, AMD precision float16, or a GPU with more memory.'); }
+    return;
+  }
   if ((state.env.MIRAI_MEMORY || 'auto') !== 'auto') return;
   if (Date.now() - oomStepAt < 20_000) return; // one step per incident (the traceback is many lines)
   const level = state.memLevel || 0;
@@ -1074,11 +1078,11 @@ const trainView = (j) => ({
 });
 const activeTraining = () => trainJobs.find((j) => ['queued', 'scanning', 'preprocessing', 'training'].includes(j.status));
 
-async function aceApi(method, p, body) {
+async function aceApi(method, p, body, timeoutMs = 120_000) {
   const key = state.env.ACESTEP_API_KEY;
   const res = await fetch(`http://127.0.0.1:${portOf(procs.api)}${p}`, {
     method, headers: { 'Content-Type': 'application/json', ...(key ? { Authorization: `Bearer ${key}` } : {}) },
-    body: body ? JSON.stringify(body) : undefined, signal: AbortSignal.timeout(120_000),
+    body: body ? JSON.stringify(body) : undefined, signal: AbortSignal.timeout(timeoutMs),
   });
   const data = await res.json().catch(() => ({}));
   if (!res.ok || (data.code && data.code !== 200)) throw new Error(data.error || data.detail || `ACE-Step ${p} answered HTTP ${res.status}`);
@@ -1093,7 +1097,14 @@ async function runTraining(j) {
   try {
     if (!procs.api.child || procs.api.status !== 'running') throw new Error('Start the music model (ACE-Step API) first. Training uses it');
     if (!j.files.some((f) => f.uploaded)) throw new Error('No songs were uploaded');
-    set({ status: 'scanning', stage: 'Reading your songs', progress: 0.02, startedAt: Date.now(), error: null });
+    // ACE-Step loads the music model lazily on the first song; its training routes don't, so load it now.
+    const health = await aceApi('GET', '/health').catch(() => ({}));
+    if (!health.models_initialized) {
+      set({ status: 'scanning', stage: 'Loading the music model', progress: 0.01, startedAt: Date.now(), error: null });
+      log('manager', `Style “${j.name}”: loading the music model first (ACE-Step loads it on first use)…`);
+      await aceApi('POST', '/v1/init', { model: state.env.ACESTEP_CONFIG_PATH || undefined, init_llm: false }, 30 * 60_000);
+    }
+    set({ status: 'scanning', stage: 'Reading your songs', progress: 0.02, startedAt: j.startedAt || Date.now(), error: null });
     log('manager', `Style “${j.name}”: scanning ${j.files.length} song(s)`);
     const scan = await aceApi('POST', '/v1/dataset/scan', {
       audio_dir: path.join(dir, 'audio'), dataset_name: `mirai_${j.id}`,
