@@ -10,7 +10,7 @@ import { spawn, execFile } from 'node:child_process';
 import { randomBytes, timingSafeEqual, scryptSync, createHash } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 
-const VERSION = '0.7.12';
+const VERSION = '0.7.13';
 const IS_WIN = process.platform === 'win32';
 // Hosting platforms (Hexaris, Docker panels…) hand the app its port in PORT — that has to win.
 const PORT = Number(process.env.PORT || process.env.ENGINE_PORT || 8010);
@@ -1164,13 +1164,13 @@ function nanAdvice() {
   if (attnAuto && !state.attnSafeAuto) {
     state.attnSafeAuto = true; saveState();
     log('manager', '⚠ Training loss became NaN. Turning on safe attention (the fast attention kernels give wrong results on some AMD GPUs).');
-    return 'Training broke: the loss became NaN (the GPU calculated something wrong). Safe attention is now on, which fixes this on many AMD cards. Click Retry.';
+    return 'Training broke: the GPU produced invalid numbers (NaN) while training. Safe attention is now on, which fixes this on many AMD cards. Click Retry.';
   }
   const dtype = state.env.MIRAI_TRAIN_DTYPE || 'bfloat16';
   if (amd && dtype !== 'float32') {
-    return `Training broke: the loss became NaN even with safe attention, in ${dtype}. Try Training precision float32 in the engine settings (needs about twice the GPU memory), run 🩺 Test GPU to check the GPU's math, or train on a GPU with better ROCm support.`;
+    return `Training broke: the GPU produced invalid numbers (NaN gradients) even with safe attention, in ${dtype}. On this card, try Training precision float32 (needs about twice the GPU memory) and run 🩺 Test GPU. If that fails too, this GPU's ROCm support can't train styles; a newer card (RDNA3, e.g. RX 7900 XTX) can.`;
   }
-  return 'Training broke: the loss became NaN. Run 🩺 Test GPU on the engine dashboard. If basic math fails there, the ROCm PyTorch build doesn\'t fit this GPU or driver.';
+  return 'Training broke: the GPU produced invalid numbers (NaN). Run 🩺 Test GPU on the engine dashboard. If basic math fails there, the ROCm PyTorch build doesn\'t fit this GPU or driver.';
 }
 
 /** Wait until the ACE-Step API answers after a (re)start. */
@@ -1247,7 +1247,8 @@ async function runTraining(j) {
     await aceApi('POST', '/v1/training/start', {
       tensor_dir: path.join(dir, 'tensors'), lora_output_dir: path.join(dir, 'lora'),
       lora_rank: s.rank, lora_alpha: s.rank * 2, lora_dropout: 0.1, learning_rate: s.learningRate,
-      train_epochs: s.epochs, train_batch_size: 1, gradient_accumulation: 4,
+      // Accumulating over more songs than exist sends every update through ACE-Step's leftover-batch path
+      train_epochs: s.epochs, train_batch_size: 1, gradient_accumulation: Math.max(1, Math.min(4, tensors)),
       save_every_n_epochs: Math.max(1, Math.round(s.epochs / 4)), training_shift: 3.0, training_seed: 42,
       gradient_checkpointing: true,
     });
@@ -1281,7 +1282,7 @@ async function runTraining(j) {
         lossHistory: lossHistory.map((h) => (Array.isArray(h) ? h[1] : typeof h === 'object' ? h.loss : h)).filter((x) => typeof x === 'number'),
       });
       // Loss turned NaN/Infinity (readable since the JSON fix in pyhooks): the GPU's math broke. Stop and fix the likely cause.
-      const lossBad = typeof st.current_loss === 'string' && /nan|inf/i.test(st.current_loss);
+      const lossBad = (typeof st.current_loss === 'string' && /nan|inf/i.test(st.current_loss)) || /Non-finite gradients/i.test(String(st.status || ''));
       if (lossBad && ++nanCount >= 2) {
         aceApi('POST', '/v1/training/stop').catch(() => {});
         throw new Error(nanAdvice());
@@ -1290,7 +1291,10 @@ async function runTraining(j) {
       // ACE-Step reports some failures only as a status text starting with ❌ (with no error field)
       const failText = typeof st.status === 'string' && /^\s*(?:❌|Error|Failed)/i.test(st.status) ? st.status.replace(/^\s*❌\s*/, '') : null;
       if (!st.is_training && failText) throw new Error(failText);
+      // ACE-Step crashes with "float division by zero" right after skipping a step with NaN/Inf gradients
+      if (!st.is_training && /division by zero/i.test(String(st.error || ''))) throw new Error(nanAdvice());
       if (seenTraining && !st.is_training) {
+        if (/division by zero/i.test(String(st.error || ''))) throw new Error(nanAdvice());
         if (st.error) throw new Error(st.error);
         break;
       }
