@@ -10,7 +10,7 @@ import { spawn, execFile } from 'node:child_process';
 import { randomBytes, timingSafeEqual, scryptSync, createHash } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 
-const VERSION = '0.5.2';
+const VERSION = '0.6.0';
 const IS_WIN = process.platform === 'win32';
 // Hosting platforms (Hexaris, Docker panels…) hand the app its port in PORT — that has to win.
 const PORT = Number(process.env.PORT || process.env.ENGINE_PORT || 8010);
@@ -47,6 +47,7 @@ function loadState() {
     installedBackend: s.installedBackend ?? null,
     rocm: { gfx: '', device: '', torchIndex: '', ...(s.rocm || {}) },
     env: { ...DEFAULT_ENV, ...(s.env || {}) },
+    memLevel: Number(s.memLevel) || 0,
     users: Array.isArray(s.users) ? s.users : [],   // [{ username, hash, createdAt }]
     // Cover-art image model (diffusers), loaded on demand next to ACE-Step
     image: { enabled: true, model: 'cagliostrolab/animagine-xl-4.0', lowVram: 'auto', idleMinutes: 10, port: 8002, ...(s.image || {}) },
@@ -76,7 +77,7 @@ let logSeq = 0;
 function log(src, text) {
   for (const line of String(text).replace(/\r/g, '\n').split('\n')) {
     if (!line.trim()) continue;
-    if (src === 'api' && /out of memory|OutOfMemoryError|HIP error: out of memory/i.test(line)) lastOom = Date.now();
+    if (src === 'api' && /out of memory|OutOfMemoryError|HIP error: out of memory/i.test(line)) { lastOom = Date.now(); onGpuOom(); }
     logs.push({ n: ++logSeq, t: Date.now(), src, text: line.slice(0, 2000) });
   }
   if (logs.length > LOG_MAX) logs.splice(0, logs.length - LOG_MAX);
@@ -484,16 +485,43 @@ function launchCommand(p) {
  *  save: keep the music model and planner in RAM until they're needed (slower, fits 8–12 GB cards)
  *  off:  keep everything on the GPU (fastest, needs lots of VRAM)
  */
+// In Auto mode the engine steps down by itself each time the GPU runs out of memory:
+const MEM_LEVELS = [
+  { name: 'GPU', note: 'everything on the GPU when needed (ACE-Step defaults)', env: {} },
+  { name: 'GPU + RAM', note: 'models wait in system RAM and move to the GPU only while they work',
+    env: { ACESTEP_OFFLOAD_TO_CPU: 'true', ACESTEP_OFFLOAD_DIT_TO_CPU: 'true', ACESTEP_LM_OFFLOAD_TO_CPU: 'true' } },
+  { name: 'GPU + CPU planner', note: 'the planner (LM) runs on the CPU, the GPU only makes the audio',
+    env: { ACESTEP_OFFLOAD_TO_CPU: 'true', ACESTEP_OFFLOAD_DIT_TO_CPU: 'true', ACESTEP_LM_DEVICE: 'cpu', ACESTEP_LM_BACKEND: 'pt' } },
+  { name: 'CPU only', note: 'no GPU at all: always works, but a song takes many minutes',
+    env: { ACESTEP_DEVICE: 'cpu', ACESTEP_LM_DEVICE: 'cpu', ACESTEP_LM_BACKEND: 'pt' } },
+];
 function memoryEnv() {
   const env = { PYTORCH_CUDA_ALLOC_CONF: 'expandable_segments:True', PYTORCH_HIP_ALLOC_CONF: 'expandable_segments:True' };
   const mode = state.env.MIRAI_MEMORY || 'auto';
-  if (mode === 'save') Object.assign(env, { ACESTEP_OFFLOAD_TO_CPU: 'true', ACESTEP_OFFLOAD_DIT_TO_CPU: 'true', ACESTEP_LM_OFFLOAD_TO_CPU: 'true' });
+  if (mode === 'auto') Object.assign(env, MEM_LEVELS[Math.min(state.memLevel || 0, MEM_LEVELS.length - 1)].env);
+  if (mode === 'save') Object.assign(env, MEM_LEVELS[1].env);
   if (mode === 'off') Object.assign(env, { ACESTEP_OFFLOAD_TO_CPU: 'false', ACESTEP_OFFLOAD_DIT_TO_CPU: 'false', ACESTEP_LM_OFFLOAD_TO_CPU: 'false' });
   return env;
 }
 
 // Out-of-memory errors from ACE-Step, surfaced on the dashboard with a fix.
 let lastOom = 0;
+let oomStepAt = 0;
+/** GPU ran out: in Auto mode, move more of the model to RAM/CPU and restart it. */
+function onGpuOom() {
+  if ((state.env.MIRAI_MEMORY || 'auto') !== 'auto') return;
+  if (Date.now() - oomStepAt < 20_000) return; // one step per incident (the traceback is many lines)
+  const level = state.memLevel || 0;
+  if (level >= MEM_LEVELS.length - 1) return;
+  oomStepAt = Date.now();
+  state.memLevel = level + 1;
+  saveState();
+  const L = MEM_LEVELS[state.memLevel];
+  log('manager', `⚠ The GPU ran out of memory. Switching to “${L.name}” mode (${L.note}) and restarting the model. Songs that failed will be retried by Mirai Music.`);
+  setTimeout(async () => {
+    try { await stop(procs.api); procs.api.restarts = 0; await cleanStart(procs.api); } catch (e) { log('manager', `Restart failed: ${e.message}`); }
+  }, 1500);
+}
 let lastRamKill = 0;
 
 function processEnv(p) {
@@ -556,7 +584,7 @@ function start(p, { fromJob = false } = {}) {
       const delay = Math.min(60_000, 5000 * 2 ** p.restarts);
       p.restarts += 1;
       log('manager', `Restarting ${p.name} in ${Math.round(delay / 1000)}s (attempt ${p.restarts})`);
-      p.restartTimer = setTimeout(() => { p.restartTimer = null; if (p.wanted && !p.child) try { start(p); } catch (e) { log('manager', e.message); } }, delay);
+      p.restartTimer = setTimeout(() => { p.restartTimer = null; if (p.wanted && !p.child) cleanStart(p).catch((e) => log('manager', e.message)); }, delay);
     }
   });
   watchHealth(p);
@@ -660,6 +688,71 @@ function stop(p) {
       else process.kill(-child.pid, 'SIGTERM'); // whole group: uv + python
     } catch { done(); }
   });
+}
+
+// ---------------------------------------------------------------------------
+// Leftover model processes. The model runs in its own process group, so if the
+// engine itself is killed (out of RAM, crash, hard restart), the old Python
+// process can survive and keep ~10 GB of VRAM. The next start then runs out of
+// GPU memory even with the smallest model. We find and stop those leftovers.
+// ---------------------------------------------------------------------------
+function procTable() {
+  const out = [];
+  let ids = [];
+  try { ids = fs.readdirSync('/proc').filter((d) => /^\d+$/.test(d)); } catch { return out; }
+  for (const id of ids) {
+    const pid = Number(id);
+    const stat = readFile(`/proc/${id}/stat`);
+    if (!stat) continue;
+    const ppid = Number(stat.slice(stat.lastIndexOf(')') + 2).split(' ')[1]);
+    const cmd = (readFile(`/proc/${id}/cmdline`) || '').replace(/\0/g, ' ').trim();
+    let cwd = null; try { cwd = fs.readlinkSync(`/proc/${id}/cwd`); } catch { /* other user */ }
+    let usesGpu = false;
+    try { usesGpu = fs.readdirSync(`/proc/${id}/fd`).some((fd) => { try { return /^\/dev\/(kfd|nvidia\d*|dri\/renderD\d+)$/.test(fs.readlinkSync(`/proc/${id}/fd/${fd}`)); } catch { return false; } }); } catch { /* other user */ }
+    out.push({ pid, ppid, cmd, cwd, usesGpu });
+  }
+  return out;
+}
+
+function leftoverModelProcs(table = procTable()) {
+  const ours = new Set([process.pid, ...Object.values(procs).map((p) => p.pid).filter(Boolean)]);
+  const byPid = new Map(table.map((t) => [t.pid, t]));
+  const isOurs = (t) => { for (let x = t, i = 0; x && i < 64; x = byPid.get(x.ppid), i++) if (ours.has(x.pid)) return true; return false; };
+  const aceReal = (() => { try { return fs.realpathSync(ACE_DIR); } catch { return ACE_DIR; } })();
+  return table.filter((t) => !isOurs(t) && (
+    /acestep[-_]api|acestep\.api|acestep_v15_pipeline|image_server\.py|acestep\/api_server/.test(t.cmd) ||
+    ((t.cwd === ACE_DIR || t.cwd === aceReal) && /python|uv\b/.test(t.cmd))
+  ));
+}
+
+async function freeGpu(why = 'before starting') {
+  if (process.platform !== 'linux') return { killed: [] };
+  const left = leftoverModelProcs();
+  for (const t of left) { try { process.kill(t.pid, 'SIGKILL'); } catch { /* gone or not ours */ } }
+  if (left.length) {
+    log('manager', `Stopped ${left.length} leftover model process(es) from an earlier run that were still holding GPU memory (pid ${left.map((t) => t.pid).join(', ')})`);
+    for (let i = 0; i < 20 && left.some((t) => fs.existsSync(`/proc/${t.pid}`)); i++) await new Promise((r) => setTimeout(r, 250));
+    await new Promise((r) => setTimeout(r, 1000)); // driver frees VRAM just after exit
+  }
+  // Anything else on the GPU?
+  const gi = await gpuInfo().catch(() => null);
+  const g = gi?.gpus?.filter((x) => !x.integrated)[state.rocm?.device ? 0 : 0] || gi?.gpus?.[0];
+  const ourGpuProc = Object.values(procs).some((p) => p.child);
+  if (g?.memTotalMB && !ourGpuProc) {
+    const used = g.memUsedMB || 0;
+    if (used > 1536) {
+      const others = procTable().filter((t) => t.usesGpu && t.pid !== process.pid).map((t) => `${t.cmd.split(' ')[0].split('/').pop()} (pid ${t.pid})`).slice(0, 6);
+      log('manager', `⚠ ${(used / 1024).toFixed(1)} of ${(g.memTotalMB / 1024).toFixed(1)} GB of GPU memory is already in use ${why}, by something other than the model.` +
+        (others.length ? ` Programs using the GPU: ${others.join(', ')}.` : ' It may be a desktop/display, a VM with GPU passthrough, or another app (run rocm-smi --showpids or radeontop to see).'));
+    }
+  }
+  return { killed: left.map((t) => t.pid), vramUsedMB: g?.memUsedMB ?? null, vramTotalMB: g?.memTotalMB ?? null };
+}
+
+/** Start after making sure no stale model is sitting on the GPU. */
+async function cleanStart(p) {
+  if (!p.child) await freeGpu();
+  start(p);
 }
 
 // ---------------------------------------------------------------------------
@@ -1107,6 +1200,7 @@ async function status() {
     oomAt: lastOom || null,
     ramKillAt: lastRamKill || null,
     memory: memoryInfo(),
+    memLevel: { level: state.memLevel || 0, name: MEM_LEVELS[state.memLevel || 0].name, note: MEM_LEVELS[state.memLevel || 0].note, mode: state.env.MIRAI_MEMORY || 'auto' },
     lastUnexpectedExit,
     training: (() => { const a = activeTraining(); return a ? { id: a.id, name: a.name, status: a.status, stage: a.stage, progress: a.progress } : null; })(),
     imageJobs: { queued: imageQueue.filter((j) => j.status === 'queued').length, running: imageQueue.some((j) => j.status === 'running') },
@@ -1182,16 +1276,24 @@ const routes = {
       if (body.rocm.torchIndex !== undefined) state.rocm.torchIndex = String(body.rocm.torchIndex).trim();
     }
     saveState();
+    if (body.env) { state.memLevel = 0; saveState(); } // new models or memory mode: try the GPU again
     await writeAceEnv();
     log('manager', 'Settings saved');
     return { ok: true, restartNeeded: Boolean(procs.api.child) };
   },
-  'POST /api/start': async () => { start(procs.api); return procView(procs.api); },
+  'POST /api/start': async () => { await cleanStart(procs.api); return procView(procs.api); },
+  'POST /gpu/reset-level': async () => { state.memLevel = 0; saveState(); log('manager', 'Memory mode reset: the model will try the GPU first again'); return { ok: true }; },
+  'POST /gpu/free': async () => {
+    // Free everything: our own model + cover-art processes and any leftovers.
+    await Promise.all([stop(procs.api), stop(procs.img), stop(procs.ui)]);
+    const r = await freeGpu('after stopping the model');
+    return { ...r, message: r.killed.length ? `Stopped ${r.killed.length} leftover process(es)` : 'No leftover model processes found' };
+  },
   'POST /api/stop': async () => { await stop(procs.api); return procView(procs.api); },
-  'POST /api/restart': async () => { await stop(procs.api); procs.api.restarts = 0; start(procs.api); return procView(procs.api); },
+  'POST /api/restart': async () => { await stop(procs.api); procs.api.restarts = 0; await cleanStart(procs.api); return procView(procs.api); },
   'POST /ui/start': async () => { start(procs.ui); return procView(procs.ui); },
   'POST /ui/stop': async () => { await stop(procs.ui); return procView(procs.ui); },
-  'POST /image/start': async () => { start(procs.img); return procView(procs.img); },
+  'POST /image/start': async () => { await cleanStart(procs.img); return procView(procs.img); },
   'POST /image/stop': async () => { await stop(procs.img); return procView(procs.img); },
   'POST /image/restart': async () => { await stop(procs.img); procs.img.restarts = 0; start(procs.img); return procView(procs.img); },
   'POST /image/install': async () => runJob('Install cover-art support', [['Adding cover-art support (diffusers)', installImageDeps]]),
@@ -1341,10 +1443,11 @@ server.listen(PORT, HOST, () => {
   log('manager', `RAM: ${(m.availableMB / 1024).toFixed(1)} of ${(m.totalMB / 1024).toFixed(1)} GB free` + (m.limitMB ? ` · service memory limit ${(m.limitMB / 1024).toFixed(1)} GB` : ''));
   heartbeat();
   setInterval(heartbeat, 5000).unref();
+  if (!(state.autoStart && isInstalled())) freeGpu('at engine start').catch(() => {});
   if (state.autoStart && isInstalled() && state.installedBackend !== effectiveBackend()) {
     log('manager', `Not auto-starting: ACE-Step is installed for ${state.installedBackend} but this machine needs ${effectiveBackend()}. Use Reinstall.`);
   } else if (state.autoStart && isInstalled()) {
-    try { start(procs.api); } catch (e) { log('manager', `Auto-start failed: ${e.message}`); }
+    cleanStart(procs.api).catch((e) => log('manager', `Auto-start failed: ${e.message}`));
   }
 });
 

@@ -74,11 +74,19 @@ Mirai Music's **Cover Studio** asks the engine for artwork. The engine runs a sm
 ## GPU memory 🧠
 
 **Model settings → GPU memory:**
-- **Auto** (default): ACE-Step moves idle parts to system RAM on cards under 20 GB.
-- **Save memory:** keeps the music model and planner in RAM until each is needed. Use this on 8–12 GB cards such as an RX 6700 XT or RTX 3060. It's a bit slower but much less likely to run out.
-- **Keep everything on the GPU:** fastest, for 20 GB+ cards.
+- **Auto** (default): starts on the GPU. If the GPU runs out of memory, the engine moves more work to system RAM/CPU by itself and restarts the model, one step per out-of-memory error:
+  1. **GPU**: ACE-Step defaults
+  2. **GPU + RAM**: models wait in system RAM and move to the GPU only while they work
+  3. **GPU + CPU planner**: the planner (LM) runs on the CPU, and the GPU only makes the audio
+  4. **CPU only**: always works, but a song takes many minutes
 
-The dashboard warns when your chosen models probably won't fit. If ACE-Step does run out of memory, a notice explains the fix. For a **12 GB card**, use `acestep-v15-turbo` (or `sft`), LM `0.6B` or `1.7B`, **no second audio model**, and Save memory. XL models need 16 GB+ in practice. The cover-art model shares the GPU too, so don't make covers while making songs on small cards.
+  The dashboard shows the current step, and **Try GPU-only again** resets it. Saving new model settings also resets it. Mirai Music retries songs that failed from running out of memory (up to 3 times).
+- **Save memory:** always step 2.
+- **Keep everything on the GPU:** fastest, for 20 GB+ cards. Never steps down.
+
+**Leftover processes:** if the engine was killed (RAM, crash), an old model process can survive and keep the GPU full, so even the smallest model then runs out. The engine now stops such leftovers before every start. **🧹 Free GPU memory** does it on demand, and the log names anything else using the GPU.
+
+For a **12 GB card**: `acestep-v15-turbo` (or `sft`), LM `0.6B`, no second audio model. XL needs 16 GB+ in practice. The cover-art model shares the GPU too.
 
 ## If the engine restarts while generating (RAM) 🧯
 
