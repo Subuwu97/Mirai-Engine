@@ -14,14 +14,14 @@ cp .env.example .env     # optional
 npm start                # or: node server.js
 ```
 
-The log prints:
+Then open `http://<this-machine>:8010` (or the address Hexaris gives the app) and **create the engine account** with a username and password. Use the same login in Mirai Music → ⚙ Settings → **Engine (GPU)**.
 
-```
-Mirai Engine 0.1.0 on http://0.0.0.0:8010
-Engine token: xxxxxxxxxxxx   ← paste this into Mirai Music → Settings → Engine
-```
-
-Open `http://<this-machine>:8010` (or the address Hexaris gives the app) and paste the token to unlock the dashboard. The token is saved in `engine-data/state.json`. Set `ENGINE_TOKEN` to choose your own.
+**Accounts**
+- **First-run setup** stays open for **30 minutes** after the engine starts, so nobody else on the network can claim it later. If you miss it, restart the engine, or use the engine token from the log.
+- **Or create the first account automatically** by setting `ENGINE_ADMIN_USER` and `ENGINE_ADMIN_PASSWORD` (handy in Hexaris).
+- **More people and password changes** are in the dashboard's **Engine accounts** card.
+- **Storage and limits:** passwords are stored as scrypt hashes in `engine-data/state.json`. Sessions are HTTP-only cookies that last 14 days, and logins are limited to 10 failed tries per 10 minutes.
+- **The API token** is still printed in the log and still works for scripts and older Mirai Music versions. Mirai Music fetches it for you when you connect with a username and password (`POST /auth/token`). Set `ENGINE_TOKEN` to choose your own.
 
 **On Hexaris:** deploy this repo as a Node app with start command `node server.js`. It uses the port Hexaris assigns (`PORT`). In Mirai Music, enter the address Hexaris gives the app, not `:8010`. Keep `engine-data/` on persistent storage, because that's where ACE-Step and its models are installed. Or set `ACE_DIR` to a folder on your big drive, e.g. `/mnt/Fukuoka/ACE-Step-1.5`.
 
@@ -68,11 +68,13 @@ Switching GPU type later? Stop the model, save the new type, then click **Reinst
 | `PORT` / `ENGINE_PORT` | `8010` | engine port (`PORT`, if your host sets it, wins) |
 | `ENGINE_HOST` | `0.0.0.0` | listen address |
 | `ENGINE_DATA` | `./engine-data` | state + default ACE-Step location |
-| `ENGINE_TOKEN` | auto | bearer token the app uses |
+| `ENGINE_TOKEN` | auto | API token (scripts / Mirai Music) |
+| `ENGINE_ADMIN_USER`, `ENGINE_ADMIN_PASSWORD` | – | create the first account on start |
+| `ENGINE_SETUP_MINUTES` | `30` | how long first-run setup stays open |
 | `ACE_DIR` | `$ENGINE_DATA/ACE-Step-1.5` | where ACE-Step is cloned |
 | `ACE_REPO` | official GitHub repo | |
 | `UV_PATH`, `GIT_PATH` | auto-detected | |
 
 ## Security
 
-Every endpoint except `/health` needs the token. Keep the port inside your Tailscale network rather than exposing it to the internet: anyone with the token can start and stop processes on that machine. The Mirai Music server talks to the engine for you, so the token never reaches the browser.
+Every endpoint except `/health`, the dashboard page and the sign-in endpoints needs a signed-in session or the token. Dashboard changes also need the dashboard's own request header, which blocks cross-site form posts. Keep the port inside your Tailscale network rather than exposing it to the internet: anyone with the token can start and stop processes on that machine. The Mirai Music server talks to the engine for you, so the token never reaches the browser.

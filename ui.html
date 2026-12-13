@@ -97,10 +97,21 @@
 <div id="login" class="login hidden">
   <form class="card" id="loginForm">
     <div class="brand"><span class="logo">🖥</span><span>Mirai <b>Engine</b></span></div>
-    <p class="muted">Enter the <b>engine token</b>. It's printed in this app's log as <code>Engine token: …</code> (in Hexaris, open the app's logs).</p>
-    <label class="f"><span>Engine token</span><input id="tokenInput" type="password" autocomplete="current-password" autofocus /></label>
+    <div id="setupIntro" class="hidden">
+      <h3 style="margin:4px 0">Create the engine account</h3>
+      <p class="muted small" style="margin:4px 0 0">This account signs in to this dashboard, and you'll use the same username and password to connect Mirai Music.</p>
+    </div>
+    <h3 id="loginTitle" style="margin:4px 0">Sign in</h3>
+    <div id="setupClosed" class="note warn hidden">Setup closed: it stays open for 30 minutes after the engine starts. Restart the engine and open this page again, or use the engine token from the log below.</div>
+    <div id="credFields">
+      <label class="f"><span>Username</span><input id="userInput" autocomplete="username" /></label>
+      <label class="f" style="margin-top:10px"><span>Password</span><input id="passInput" type="password" autocomplete="current-password" /></label>
+      <label class="f hidden" id="pass2Row" style="margin-top:10px"><span>Confirm password</span><input id="pass2Input" type="password" autocomplete="new-password" /></label>
+    </div>
+    <label class="f hidden" id="tokenRow"><span>Engine token <span class="muted">(from the app's log: “Engine token: …”)</span></span><input id="tokenInput" type="password" /></label>
     <div id="loginErr" class="note err hidden"></div>
-    <button class="btn primary" style="justify-content:center">Unlock</button>
+    <button class="btn primary" id="loginBtn" style="justify-content:center">Sign in</button>
+    <button type="button" class="link small" id="tokenToggle" style="align-self:center">Use the engine token instead</button>
   </form>
 </div>
 
@@ -110,7 +121,8 @@
     <div class="brand"><span class="logo">🖥</span><span>Mirai <b>Engine</b></span> <span class="muted small" id="hostLine"></span></div>
     <div class="row">
       <span class="small"><span id="topDot" class="dot"></span> <span id="topStatus">…</span></span>
-      <button class="btn" id="logoutBtn">Lock</button>
+      <span class="small muted" id="whoLine"></span>
+      <button class="btn" id="logoutBtn">Sign out</button>
     </div>
   </header>
 
@@ -249,6 +261,32 @@
       </div>
     </div>
 
+    <!-- Accounts -->
+    <div class="grid2">
+      <div class="card">
+        <div class="head"><h3>👥 Engine accounts</h3></div>
+        <p class="small muted" style="margin:0">Anyone with an account can install, start and stop the model. Mirai Music connects with any of these accounts.</p>
+        <div id="userList" class="small"></div>
+        <form id="addUserForm" class="row">
+          <input name="username" placeholder="username" style="flex:1;min-width:120px" />
+          <input name="password" type="password" placeholder="password (8+)" autocomplete="new-password" style="flex:1;min-width:120px" />
+          <button class="btn">Add</button>
+        </form>
+      </div>
+      <form class="card" id="pwForm">
+        <h3>🔑 Change my password</h3>
+        <div class="form">
+          <label class="f"><span>Current password</span><input name="currentPassword" type="password" autocomplete="current-password" /></label>
+          <label class="f"><span>New password</span><input name="newPassword" type="password" autocomplete="new-password" /></label>
+        </div>
+        <div class="row" style="justify-content:space-between">
+          <button type="button" class="link small" id="showTokenBtn">Show API token (for scripts)</button>
+          <button class="btn primary">Change password</button>
+        </div>
+        <code id="tokenShow" class="hidden" style="word-break:break-all"></code>
+      </form>
+    </div>
+
     <!-- Logs -->
     <div class="card">
       <div class="head">
@@ -274,7 +312,9 @@
 (() => {
   const $ = (id) => document.getElementById(id);
   const LABEL = { stopped: 'Stopped', starting: 'Starting…', running: 'Running', crashed: 'Crashed', stopping: 'Stopping…' };
-  let token = localStorage.getItem('mirai-engine-token') || '';
+  // Signed-in via cookie session; the token is only a fallback for older setups.
+  let token = sessionStorage.getItem('mirai-engine-token') || '';
+  let me = null, mode = 'login'; // login | setup | token
   let st = null, cfgDirty = false, logAfter = 0, logLines = [], logFilter = 'all', stick = true, timers = [];
 
   const toast = (msg) => { const t = $('toast'); t.textContent = msg; t.classList.remove('hidden'); clearTimeout(toast.t); toast.t = setTimeout(() => t.classList.add('hidden'), 3500); };
@@ -282,36 +322,105 @@
   const esc = (s) => String(s).replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
 
   async function call(method, path, body) {
-    const res = await fetch(path, {
-      method,
-      headers: { Authorization: 'Bearer ' + token, ...(body ? { 'Content-Type': 'application/json' } : {}) },
-      body: body ? JSON.stringify(body) : undefined,
-    });
+    const headers = { 'X-Mirai-Engine': '1', ...(body ? { 'Content-Type': 'application/json' } : {}) };
+    if (token) headers.Authorization = 'Bearer ' + token;
+    const res = await fetch(path, { method, headers, credentials: 'same-origin', body: body ? JSON.stringify(body) : undefined });
     const json = await res.json().catch(() => ({}));
-    if (res.status === 401) { lock('That token is not right.'); throw new Error('Unauthorized'); }
+    if (res.status === 401 && !path.startsWith('/auth/')) { if (timers.length) signedOut('Your session ended. Sign in again.'); throw new Error('Unauthorized'); }
     if (!res.ok) throw new Error(json.error || 'Request failed (' + res.status + ')');
     return json;
   }
 
   // ---------- auth ----------
-  function lock(err) {
+  function setMode(m, info = {}) {
+    mode = m;
+    show($('setupIntro'), m === 'setup'); show($('loginTitle'), m !== 'setup');
+    $('loginTitle').textContent = m === 'token' ? 'Unlock with the engine token' : 'Sign in';
+    show($('credFields'), m !== 'token'); show($('tokenRow'), m === 'token');
+    show($('pass2Row'), m === 'setup');
+    show($('setupClosed'), !!info.setupClosed);
+    $('passInput').autocomplete = m === 'setup' ? 'new-password' : 'current-password';
+    $('loginBtn').textContent = m === 'setup' ? 'Create account' : m === 'token' ? 'Unlock' : 'Sign in';
+    $('tokenToggle').textContent = m === 'token' ? 'Sign in with a username instead' : 'Use the engine token instead';
+    (m === 'token' ? $('tokenInput') : $('userInput')).focus();
+  }
+  function signedOut(err) {
     timers.forEach(clearInterval); timers = [];
-    token = ''; localStorage.removeItem('mirai-engine-token');
+    token = ''; sessionStorage.removeItem('mirai-engine-token'); me = null;
     show($('app'), false); show($('login'), true);
     $('loginErr').textContent = err || ''; show($('loginErr'), !!err);
-    $('tokenInput').focus();
+    boot(true);
   }
-  async function unlock() {
+  function enter() {
+    show($('login'), false); show($('app'), true);
+    $('whoLine').textContent = me ? 'Signed in as ' + me : 'Using the engine token';
+    refresh(); pollLogs(); loadUsers();
+    timers.push(setInterval(refresh, 3000), setInterval(pollLogs, 1500));
+  }
+  async function boot(keepError) {
+    if (!keepError) show($('loginErr'), false);
+    let info = {};
+    try { info = await (await fetch('/auth/me', { credentials: 'same-origin' })).json(); } catch {}
+    if (info.user) { me = info.user; return enter(); }
+    if (token) { try { await call('GET', '/status'); return enter(); } catch { token = ''; } }
+    show($('login'), true);
+    if (info.needsSetup) setMode(info.setupOpen ? 'setup' : 'token', { setupClosed: !info.setupOpen });
+    else setMode('login');
+  }
+  $('loginForm').onsubmit = async (e) => {
+    e.preventDefault();
+    show($('loginErr'), false);
     try {
-      await call('GET', '/status');
-      localStorage.setItem('mirai-engine-token', token);
-      show($('login'), false); show($('app'), true);
-      refresh(); pollLogs();
-      timers.push(setInterval(refresh, 3000), setInterval(pollLogs, 1500));
-    } catch (e) { if (e.message !== 'Unauthorized') lock(e.message); }
+      if (mode === 'token') {
+        token = $('tokenInput').value.trim();
+        if (!token) return;
+        await call('GET', '/status');
+        sessionStorage.setItem('mirai-engine-token', token);
+        // Engine with no account yet: offer to create one now that we're trusted.
+        return enter();
+      }
+      const username = $('userInput').value.trim(), password = $('passInput').value;
+      if (mode === 'setup' && password !== $('pass2Input').value) throw new Error('The passwords don\'t match');
+      const r = await call('POST', mode === 'setup' ? '/auth/setup' : '/auth/login', { username, password });
+      me = r.user; enter();
+    } catch (err) {
+      if (mode === 'token') token = '';
+      $('loginErr').textContent = err.message === 'Unauthorized' ? 'That token is not right' : err.message; show($('loginErr'), true);
+    }
+  };
+  $('tokenToggle').onclick = () => setMode(mode === 'token' ? 'login' : 'token');
+  $('logoutBtn').onclick = async () => { try { await call('POST', '/auth/logout'); } catch {} signedOut(); };
+
+  // ---------- accounts ----------
+  async function loadUsers() {
+    try {
+      const r = await call('GET', '/users');
+      $('userList').innerHTML = r.users.length ? r.users.map((u) =>
+        '<div class="row" style="justify-content:space-between;padding:6px 0;border-bottom:1px solid var(--line)"><span>👤 <b>' + esc(u.username) + '</b>' + (u.you ? ' <span class="pill ok">you</span>' : '') +
+        '</span>' + (u.you ? '' : '<button class="link small" data-del="' + esc(u.username) + '" style="color:var(--red)">Remove</button>') + '</div>').join('')
+        : '<div class="note warn">No accounts yet. Add one so you can sign in without the token.</div>';
+      $('userList').querySelectorAll('[data-del]').forEach((b) => b.onclick = async () => {
+        if (!confirm('Remove the engine account “' + b.dataset.del + '”?')) return;
+        try { await call('DELETE', '/users/' + encodeURIComponent(b.dataset.del)); toast('Removed'); loadUsers(); } catch (e) { toast('⚠ ' + e.message); }
+      });
+      show($('pwForm'), !!me);
+    } catch {}
   }
-  $('loginForm').onsubmit = (e) => { e.preventDefault(); token = $('tokenInput').value.trim(); if (token) unlock(); };
-  $('logoutBtn').onclick = () => lock();
+  $('addUserForm').onsubmit = async (e) => {
+    e.preventDefault();
+    const f = e.currentTarget;
+    try { await call('POST', '/users', { username: f.username.value, password: f.password.value }); f.reset(); toast('Account added'); loadUsers(); }
+    catch (err) { toast('⚠ ' + err.message); }
+  };
+  $('pwForm').onsubmit = async (e) => {
+    e.preventDefault();
+    const f = e.currentTarget;
+    try { await call('POST', '/account/password', { currentPassword: f.currentPassword.value, newPassword: f.newPassword.value }); f.reset(); toast('Password changed'); }
+    catch (err) { toast('⚠ ' + err.message); }
+  };
+  $('showTokenBtn').onclick = async () => {
+    try { const r = await call('GET', '/token'); $('tokenShow').textContent = r.token; show($('tokenShow'), true); } catch (e) { toast('⚠ ' + e.message); }
+  };
 
   // ---------- status ----------
   async function refresh() {
@@ -499,7 +608,7 @@
   $('logClear').onclick = async () => { try { await call('POST', '/logs/clear'); } catch {} logLines = []; renderLogs(); };
 
   // ---------- boot ----------
-  if (token) unlock(); else lock();
+  boot();
 })();
 </script>
 </body>

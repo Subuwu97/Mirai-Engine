@@ -7,10 +7,10 @@ import fsp from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { spawn, execFile } from 'node:child_process';
-import { randomBytes, timingSafeEqual } from 'node:crypto';
+import { randomBytes, timingSafeEqual, scryptSync, createHash } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 
-const VERSION = '0.2.4';
+const VERSION = '0.3.0';
 const IS_WIN = process.platform === 'win32';
 // Hosting platforms (Hexaris, Docker panels…) hand the app its port in PORT — that has to win.
 const PORT = Number(process.env.PORT || process.env.ENGINE_PORT || 8010);
@@ -46,6 +46,7 @@ function loadState() {
     installedBackend: s.installedBackend ?? null,
     rocm: { gfx: '', device: '', torchIndex: '', ...(s.rocm || {}) },
     env: { ...DEFAULT_ENV, ...(s.env || {}) },
+    users: Array.isArray(s.users) ? s.users : [],   // [{ username, hash, createdAt }]
   };
 }
 const state = loadState();
@@ -610,10 +611,80 @@ function nvidiaInfo() {
 // ---------------------------------------------------------------------------
 function httpError(status, message) { const e = new Error(message); e.status = status; return e; }
 
-function authorized(req) {
+// ---------------------------------------------------------------------------
+// Accounts: username + password for the dashboard. The API token stays for Mirai Music
+// (which can fetch it with a username + password via POST /auth/token).
+// ---------------------------------------------------------------------------
+const STARTED_AT = Date.now();
+const SETUP_WINDOW_MS = Number(process.env.ENGINE_SETUP_MINUTES || 30) * 60_000; // first account must be created within 30 min of start (restart to reopen)
+const SESSION_MS = 14 * 864e5;
+const sessions = new Map(); // sha256(token) → { username, expires }
+const COOKIE = 'me_session';
+const USERNAME_RE = /^[a-z0-9][a-z0-9._-]{1,31}$/i;
+
+function hashPw(pw) {
+  const salt = randomBytes(16);
+  return `scrypt$16384$${salt.toString('base64')}$${scryptSync(pw, salt, 64, { N: 16384, r: 8, p: 1 }).toString('base64')}`;
+}
+function checkPw(pw, stored) {
+  try {
+    const [, n, salt, hash] = stored.split('$');
+    const want = Buffer.from(hash, 'base64');
+    return timingSafeEqual(want, scryptSync(String(pw), Buffer.from(salt, 'base64'), want.length, { N: Number(n), r: 8, p: 1 }));
+  } catch { return false; }
+}
+const findUser = (name) => state.users.find((u) => u.username.toLowerCase() === String(name || '').trim().toLowerCase());
+const shaHex = (t) => createHash('sha256').update(t).digest('hex');
+function addUser(username, password) {
+  username = String(username || '').trim();
+  if (!USERNAME_RE.test(username)) throw httpError(400, 'Usernames are 2–32 letters, numbers, dots, dashes or underscores');
+  if (typeof password !== 'string' || password.length < 8) throw httpError(400, 'Use at least 8 characters for the password');
+  if (findUser(username)) throw httpError(409, 'That username is taken');
+  state.users.push({ username, hash: hashPw(password), createdAt: Date.now() });
+  saveState();
+}
+const setupOpen = () => state.users.length === 0 && Date.now() - STARTED_AT < SETUP_WINDOW_MS;
+
+// Optional: create the first account from the environment (e.g. ENGINE_ADMIN_USER / ENGINE_ADMIN_PASSWORD in Hexaris).
+if (!state.users.length && process.env.ENGINE_ADMIN_USER && process.env.ENGINE_ADMIN_PASSWORD) {
+  try { addUser(process.env.ENGINE_ADMIN_USER, process.env.ENGINE_ADMIN_PASSWORD); } catch (e) { console.error(`ENGINE_ADMIN_USER: ${e.message}`); }
+}
+
+function readCookie(req, name) {
+  for (const part of (req.headers.cookie || '').split(';')) {
+    const i = part.indexOf('=');
+    if (i > 0 && part.slice(0, i).trim() === name) return decodeURIComponent(part.slice(i + 1).trim());
+  }
+  return null;
+}
+function newSession(res, username) {
+  const token = randomBytes(32).toString('base64url');
+  sessions.set(shaHex(token), { username, expires: Date.now() + SESSION_MS });
+  res.setHeader('Set-Cookie', `${COOKIE}=${token}; HttpOnly; SameSite=Lax; Path=/; Max-Age=${SESSION_MS / 1000}`);
+}
+function sessionUser(req) {
+  const t = readCookie(req, COOKIE);
+  if (!t) return null;
+  const s = sessions.get(shaHex(t));
+  if (!s || s.expires < Date.now() || !findUser(s.username)) return null;
+  return s.username;
+}
+setInterval(() => { for (const [k, v] of sessions) if (v.expires < Date.now()) sessions.delete(k); }, 3600_000).unref();
+
+const attempts = new Map();
+function throttled(ip) { const a = attempts.get(ip); return a && Date.now() - a.first < 10 * 60_000 && a.n >= 10; }
+function failed(ip) { const a = attempts.get(ip); if (!a || Date.now() - a.first > 10 * 60_000) attempts.set(ip, { n: 1, first: Date.now() }); else a.n += 1; }
+const clientIp = (req) => req.socket.remoteAddress || '?';
+
+/** Who is calling: 'token' (Mirai Music / scripts), a username (dashboard session), or null. */
+function caller(req) {
   const got = (req.headers.authorization || '').replace(/^Bearer\s+/i, '');
-  const a = Buffer.from(got), b = Buffer.from(state.token);
-  return a.length === b.length && timingSafeEqual(a, b);
+  if (got) {
+    const a = Buffer.from(got), b = Buffer.from(state.token);
+    if (a.length === b.length && timingSafeEqual(a, b)) return { kind: 'token' };
+  }
+  const u = sessionUser(req);
+  return u ? { kind: 'session', username: u } : null;
 }
 
 async function readJson(req) {
@@ -728,11 +799,94 @@ const server = http.createServer(async (req, res) => {
   if (req.method === 'OPTIONS') return send(204, {});
   if (url.pathname === '/health') return send(200, { ok: true, name: 'mirai-engine', version: VERSION });
   if ((url.pathname === '/' || url.pathname === '/index.html') && req.method === 'GET') {
-    // The dashboard. It asks for the token itself, so serving the page is safe.
+    // The dashboard. It signs in by itself, so serving the page is safe.
     res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-cache' });
     return res.end(UI_HTML);
   }
-  if (!authorized(req)) return send(401, { error: 'Wrong or missing engine token' });
+  // ---- sign-in endpoints (no auth needed) ----
+  try {
+    if (url.pathname === '/auth/me' && req.method === 'GET') {
+      const who = caller(req);
+      return send(200, { user: who?.kind === 'session' ? who.username : null, needsSetup: state.users.length === 0, setupOpen: setupOpen() });
+    }
+    if (url.pathname === '/auth/setup' && req.method === 'POST') {
+      const body = await readJson(req);
+      // Within the setup window anyone on your network can claim it; afterwards only with the token.
+      const viaToken = caller(req)?.kind === 'token' || (body.token && body.token === state.token);
+      if (state.users.length) return send(409, { error: 'The engine already has an account. Sign in instead' });
+      if (!setupOpen() && !viaToken) return send(403, { error: 'Setup is closed (it stays open for 30 minutes after the engine starts). Restart the engine, or use the engine token from the log' });
+      addUser(body.username, body.password);
+      newSession(res, findUser(body.username).username);
+      log('manager', `Created engine account “${body.username}”`);
+      return send(201, { user: findUser(body.username).username });
+    }
+    if ((url.pathname === '/auth/login' || url.pathname === '/auth/token') && req.method === 'POST') {
+      const ip = clientIp(req);
+      if (throttled(ip)) return send(429, { error: 'Too many tries. Wait 10 minutes and try again' });
+      const body = await readJson(req);
+      const u = findUser(body.username);
+      const ok = checkPw(body.password || '', u?.hash || 'scrypt$16384$AAAAAAAAAAAAAAAAAAAAAA==$AAAA');
+      if (!u || !ok) { failed(ip); return send(401, { error: 'Wrong username or password' }); }
+      attempts.delete(ip);
+      if (url.pathname === '/auth/token') {
+        // For Mirai Music's “connect with username + password”: hand back the API token.
+        log('manager', `Mirai Music connected as “${u.username}”`);
+        return send(200, { token: state.token, user: u.username });
+      }
+      newSession(res, u.username);
+      return send(200, { user: u.username });
+    }
+    if (url.pathname === '/auth/logout' && req.method === 'POST') {
+      const t = readCookie(req, COOKIE);
+      if (t) sessions.delete(shaHex(t));
+      res.setHeader('Set-Cookie', `${COOKIE}=; HttpOnly; SameSite=Lax; Path=/; Max-Age=0`);
+      return send(200, { ok: true });
+    }
+  } catch (err) { return send(err.status || 500, { error: err.message }); }
+
+  const who = caller(req);
+  if (!who) return send(401, { error: state.users.length ? 'Please sign in' : 'Create the engine account first', needsSetup: state.users.length === 0 });
+  // Cookie sessions must come from the dashboard itself (blocks cross-site form posts).
+  if (who.kind === 'session' && req.method !== 'GET' && req.headers['x-mirai-engine'] !== '1') return send(403, { error: 'Missing request header' });
+
+  // ---- accounts (signed in) ----
+  try {
+    if (url.pathname === '/users' && req.method === 'GET') {
+      return send(200, { users: state.users.map((u) => ({ username: u.username, createdAt: u.createdAt, you: u.username === who.username })) });
+    }
+    if (url.pathname === '/users' && req.method === 'POST') {
+      const body = await readJson(req);
+      addUser(body.username, body.password);
+      log('manager', `Added engine account “${body.username}”`);
+      return send(201, { ok: true });
+    }
+    if (url.pathname.startsWith('/users/') && req.method === 'DELETE') {
+      const name = decodeURIComponent(url.pathname.slice(7));
+      const u = findUser(name);
+      if (!u) return send(404, { error: 'No such account' });
+      if (state.users.length === 1) return send(400, { error: 'Keep at least one account' });
+      if (who.username && u.username === who.username) return send(400, { error: 'You can\'t remove your own account' });
+      state.users = state.users.filter((x) => x !== u);
+      for (const [k, v] of sessions) if (v.username === u.username) sessions.delete(k);
+      saveState();
+      log('manager', `Removed engine account “${u.username}”`);
+      return send(200, { ok: true });
+    }
+    if (url.pathname === '/account/password' && req.method === 'POST') {
+      if (who.kind !== 'session') return send(400, { error: 'Sign in to the dashboard to change a password' });
+      const body = await readJson(req);
+      const u = findUser(who.username);
+      if (!checkPw(body.currentPassword || '', u.hash)) return send(400, { error: 'Your current password is wrong' });
+      if (typeof body.newPassword !== 'string' || body.newPassword.length < 8) return send(400, { error: 'Use at least 8 characters for the password' });
+      u.hash = hashPw(body.newPassword);
+      saveState();
+      return send(200, { ok: true });
+    }
+    if (url.pathname === '/token' && req.method === 'GET' && who.kind === 'session') {
+      return send(200, { token: state.token }); // shown on request in the dashboard (advanced)
+    }
+  } catch (err) { return send(err.status || 500, { error: err.message }); }
+
   const handler = routes[`${req.method} ${url.pathname}`];
   if (!handler) return send(404, { error: 'Not found' });
   try { send(200, await handler(req, url)); }
@@ -747,7 +901,10 @@ server.on('error', (err) => {
 server.listen(PORT, HOST, () => {
   console.log(`Mirai Engine ${VERSION} on http://${HOST}:${PORT}`);
   console.log(`ACE-Step folder: ${ACE_DIR}`);
-  console.log(`Engine token: ${state.token}   ← use this to unlock the dashboard (open this app's address) or in Mirai Music → Settings → Engine`);
+  if (!state.users.length) {
+    console.log(`No engine account yet. Open http://<this-machine>:${PORT} within 30 minutes to create one.`);
+  }
+  console.log(`Engine token: ${state.token}   (only needed for scripts or older Mirai Music; sign in with your username instead)`);
   log('manager', `Mirai Engine ${VERSION} started (${process.platform})`);
   if (state.autoStart && isInstalled() && state.installedBackend !== effectiveBackend()) {
     log('manager', `Not auto-starting: ACE-Step is installed for ${state.installedBackend} but this machine needs ${effectiveBackend()}. Use Reinstall.`);
