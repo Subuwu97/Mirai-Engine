@@ -10,7 +10,7 @@ import { spawn, execFile } from 'node:child_process';
 import { randomBytes, timingSafeEqual, scryptSync, createHash } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 
-const VERSION = '0.7.1';
+const VERSION = '0.7.2';
 const IS_WIN = process.platform === 'win32';
 // Hosting platforms (Hexaris, Docker panels…) hand the app its port in PORT — that has to win.
 const PORT = Number(process.env.PORT || process.env.ENGINE_PORT || 8010);
@@ -84,6 +84,7 @@ function log(src, text) {
   for (const line of String(text).replace(/\r/g, '\n').split('\n')) {
     if (!line.trim()) continue;
     if (src === 'api' && /out of memory|OutOfMemoryError|HIP error: out of memory/i.test(line)) { lastOom = Date.now(); onGpuOom(); }
+    if (src === 'api' && /AudioSaver\].*(failed|Failed)|ffmpeg executable not found/.test(line)) logs.push({ n: ++logSeq, t: Date.now(), src: 'manager', text: '⚠ ACE-Step couldn\'t save the audio file (see the line above). For MP3 it needs ffmpeg. The engine installs a private copy on the next model start, or run apt install ffmpeg.' });
     logs.push({ n: ++logSeq, t: Date.now(), src, text: line.slice(0, 2000) });
   }
   if (logs.length > LOG_MAX) logs.splice(0, logs.length - LOG_MAX);
@@ -558,6 +559,7 @@ function processEnv(p) {
   for (const [k, v] of Object.entries(state.env)) if (v !== '') env[k] = v; else delete env[k];
   Object.assign(env, memoryEnv());
   env.PYTHONPATH = [PYHOOKS_DIR, env.PYTHONPATH].filter(Boolean).join(path.delimiter);
+  if (fs.existsSync(path.join(FFMPEG_DIR, 'ffmpeg'))) env.PATH = [FFMPEG_DIR, env.PATH].filter(Boolean).join(path.delimiter);
   // Never let the model take every CPU core: leave room for the OS, Hexaris and other apps.
   const threads = String(Math.max(1, Math.min(cpuBudget(), os.cpus().length - 2)));
   for (const k of ['OMP_NUM_THREADS', 'MKL_NUM_THREADS', 'OPENBLAS_NUM_THREADS', 'NUMEXPR_NUM_THREADS', 'TORCH_NUM_THREADS']) env[k] = threads;
@@ -855,9 +857,37 @@ async function handleBadAudio(kind) {
   return { switched: true, applied: steps };
 }
 
+// ACE-Step calls the `ffmpeg` program to save MP3 (and Opus/AAC). Without it the save fails
+// silently and jobs "finish" with no audio. If the machine has none, keep a private copy.
+const FFMPEG_DIR = path.join(DATA, 'bin');
+let ffmpegChecked = false;
+async function ensureFfmpeg() {
+  if (ffmpegChecked || IS_WIN) return;
+  if (which('ffmpeg') || fs.existsSync(path.join(FFMPEG_DIR, 'ffmpeg'))) { ffmpegChecked = true; return; }
+  log('manager', 'ffmpeg is not installed on this machine, and ACE-Step needs it to save MP3 files. Installing a private copy (imageio-ffmpeg)…');
+  try {
+    const py = envPython();
+    const getExe = () => new Promise((resolve) => execFile(py, ['-c', 'import imageio_ffmpeg as f; print(f.get_ffmpeg_exe())'], { timeout: 60_000 }, (e, out) => resolve(e ? null : String(out).trim())));
+    let exe = await getExe();
+    if (!exe) {
+      await runUv(['pip', 'install', '--python', py, 'imageio-ffmpeg'], { cwd: ACE_DIR });
+      exe = await getExe();
+    }
+    if (!exe) throw new Error('imageio-ffmpeg did not provide a binary');
+    await fsp.mkdir(FFMPEG_DIR, { recursive: true });
+    await fsp.rm(path.join(FFMPEG_DIR, 'ffmpeg'), { force: true });
+    await fsp.symlink(exe, path.join(FFMPEG_DIR, 'ffmpeg'));
+    log('manager', `✓ Private ffmpeg ready (${exe}). MP3 saving works now.`);
+    ffmpegChecked = true;
+  } catch (err) {
+    log('manager', `⚠ Couldn't set up ffmpeg (${err.message}). Install it on the server (apt install ffmpeg), or set the song format to FLAC/WAV in Mirai Music.`);
+  }
+}
+
 /** Start after making sure no stale model is sitting on the GPU. */
 async function cleanStart(p) {
   if (!p.child) await freeGpu();
+  if (!p.child && p.name === 'api') await ensureFfmpeg();
   start(p);
 }
 
