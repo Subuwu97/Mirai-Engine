@@ -10,7 +10,7 @@ import { spawn, execFile } from 'node:child_process';
 import { randomBytes, timingSafeEqual, scryptSync, createHash } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 
-const VERSION = '0.3.0';
+const VERSION = '0.4.0';
 const IS_WIN = process.platform === 'win32';
 // Hosting platforms (Hexaris, Docker panels…) hand the app its port in PORT — that has to win.
 const PORT = Number(process.env.PORT || process.env.ENGINE_PORT || 8010);
@@ -47,6 +47,8 @@ function loadState() {
     rocm: { gfx: '', device: '', torchIndex: '', ...(s.rocm || {}) },
     env: { ...DEFAULT_ENV, ...(s.env || {}) },
     users: Array.isArray(s.users) ? s.users : [],   // [{ username, hash, createdAt }]
+    // Cover-art image model (diffusers), loaded on demand next to ACE-Step
+    image: { enabled: true, model: 'cagliostrolab/animagine-xl-4.0', lowVram: 'auto', idleMinutes: 10, port: 8002, ...(s.image || {}) },
   };
 }
 const state = loadState();
@@ -220,6 +222,9 @@ function detectBackend() {
 const effectiveBackend = () => (state.backend === 'auto' ? detectBackend() : state.backend);
 const rocmVenvDir = () => path.join(ACE_DIR, IS_WIN ? 'venv_rocm' : '.venv');
 const rocmPython = () => path.join(rocmVenvDir(), IS_WIN ? 'Scripts/python.exe' : 'bin/python');
+/** Python inside ACE-Step's environment (ROCm venv for AMD, uv's .venv otherwise). */
+const envPython = () => (state.installedBackend === 'amd' ? rocmPython() : path.join(ACE_DIR, '.venv', IS_WIN ? 'Scripts/python.exe' : 'bin/python'));
+const IMAGE_SCRIPT = path.join(path.dirname(fileURLToPath(import.meta.url)), 'image_server.py');
 const hasSource = () => fs.existsSync(path.join(ACE_DIR, 'pyproject.toml'));
 const isInstalled = () => hasSource() && Boolean(state.installedBackend) &&
   (state.installedBackend !== 'amd' || fs.existsSync(rocmPython()));
@@ -315,6 +320,7 @@ function installSteps() {
     }],
     ...pythonSteps(effectiveBackend()),
     ['Writing ACE-Step settings', writeAceEnv],
+    ['Adding cover-art support (diffusers)', async () => { if (state.image.enabled) await installImageDeps(); }],
   ];
 }
 
@@ -328,6 +334,13 @@ async function runUv(args, opts = {}) {
     log('manager', `⚠ The storage refused a permission change. Retrying with uv's build cache in ${tmp}`);
     await run('install', findUv(), args, { ...opts, env: { ...(opts.env || {}), UV_CACHE_DIR: tmp, TMPDIR: os.tmpdir() } });
   }
+}
+
+async function installImageDeps() {
+  const py = envPython();
+  if (!fs.existsSync(py)) throw new Error('Install ACE-Step first');
+  // diffusers/accelerate/safetensors only; PyTorch and transformers come from ACE-Step's own install.
+  await runUv(['pip', 'install', '--python', py, 'diffusers>=0.30', 'accelerate', 'safetensors'], { cwd: ACE_DIR });
 }
 
 function autoPickAmd() {
@@ -449,10 +462,12 @@ function rocmEnv() {
 const procs = {
   api: { name: 'api', args: ['run', 'acestep-api'], status: 'stopped', restarts: 0 },
   ui: { name: 'ui', args: ['run', 'acestep'], status: 'stopped', restarts: 0 },
+  img: { name: 'img', args: [], status: 'stopped', restarts: 0 },
 };
-const portOf = (p) => (p.name === 'api' ? Number(state.env.ACESTEP_API_PORT || 8001) : state.uiPort);
+const portOf = (p) => (p.name === 'api' ? Number(state.env.ACESTEP_API_PORT || 8001) : p.name === 'img' ? Number(state.image.port) : state.uiPort);
 
 function launchCommand(p) {
+  if (p.name === 'img') return { cmd: envPython(), args: [IMAGE_SCRIPT] };
   if (state.installedBackend === 'amd') {
     // Never `uv run` here: it would swap ROCm PyTorch for CUDA PyTorch.
     const args = p.name === 'api' ? ['acestep/api_server.py'] : ['-m', 'acestep.acestep_v15_pipeline', '--port', String(state.uiPort)];
@@ -467,6 +482,12 @@ function processEnv(p) {
   if (p.name === 'ui') {
     env.GRADIO_SERVER_NAME = '0.0.0.0';
     env.GRADIO_SERVER_PORT = String(state.uiPort);
+  }
+  if (p.name === 'img') {
+    env.IMG_MODEL = state.image.model;
+    env.IMG_PORT = String(state.image.port);
+    env.IMG_LOW_VRAM = state.image.lowVram;
+    env.IMG_IDLE_MIN = String(state.image.idleMinutes);
   }
   env.PYTHONUNBUFFERED = '1';
   return env;
@@ -515,7 +536,7 @@ function watchHealth(p) {
   clearInterval(p.healthTimer);
   p.healthTimer = setInterval(async () => {
     if (!p.child) return clearInterval(p.healthTimer);
-    const ok = await probe(`http://127.0.0.1:${portOf(p)}${p.name === 'api' ? '/health' : '/'}`);
+    const ok = await probe(`http://127.0.0.1:${portOf(p)}${p.name === 'ui' ? '/' : '/health'}`);
     if (ok && p.status !== 'running') { p.status = 'running'; log('manager', `${p.name} is ready ✓`); }
     if (!ok && p.status === 'running') p.status = 'starting';
   }, 2000);
@@ -523,6 +544,72 @@ function watchHealth(p) {
 
 async function probe(url) {
   try { const r = await fetch(url, { signal: AbortSignal.timeout(1500) }); return r.ok; } catch { return false; }
+}
+
+// ---------------------------------------------------------------------------
+// Cover-art jobs: one at a time; the image server is started on demand.
+// ---------------------------------------------------------------------------
+const imageQueue = []; // { id, status, request, result, error, createdAt, finishedAt }
+const imageInfo = { loaded: false, loading: false };
+let imageBusy = false;
+
+async function imageHealth() {
+  try {
+    const r = await fetch(`http://127.0.0.1:${state.image.port}/health`, { signal: AbortSignal.timeout(2000) });
+    if (!r.ok) return null;
+    const j = await r.json();
+    Object.assign(imageInfo, j);
+    return j;
+  } catch { return null; }
+}
+setInterval(() => { if (procs.img.child) imageHealth(); }, 5000).unref();
+
+async function runImageQueue() {
+  if (imageBusy) return;
+  imageBusy = true;
+  try {
+    for (;;) {
+      const j = imageQueue.find((x) => x.status === 'queued');
+      if (!j) break;
+      j.status = 'running';
+      j.startedAt = Date.now();
+      try {
+        if (!procs.img.child) {
+          log('manager', 'Starting the cover-art model for a new request…');
+          start(procs.img, { fromJob: true });
+        }
+        // The server itself starts quickly; the model loads (or downloads) on the first image.
+        const t0 = Date.now();
+        while (!(await imageHealth())) {
+          if (!procs.img.child && !procs.img.restartTimer) throw new Error(procs.img.lastError ? `Cover-art server stopped: ${procs.img.lastError}` : 'Cover-art server stopped. Check the engine log');
+          if (Date.now() - t0 > 3 * 60_000) throw new Error('The cover-art server didn\'t start. Check the engine log');
+          await new Promise((r) => setTimeout(r, 1500));
+        }
+        log('manager', `Making ${j.request.count || 1} cover image(s)…`);
+        const r = await fetch(`http://127.0.0.1:${state.image.port}/generate`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(j.request),
+          signal: AbortSignal.timeout(60 * 60_000), // first run downloads ~7 GB
+        });
+        const out = await r.json().catch(() => ({}));
+        if (!r.ok) throw new Error(out.error || `Cover-art server returned ${r.status}`);
+        j.result = out;
+        j.status = 'done';
+        log('manager', `✓ Cover image(s) ready in ${Math.round((Date.now() - j.startedAt) / 1000)}s`);
+      } catch (err) {
+        j.status = 'failed';
+        j.error = err.message;
+        log('manager', `✕ Cover art failed: ${err.message}`);
+      }
+      j.finishedAt = Date.now();
+    }
+  } finally {
+    imageBusy = false;
+    // Forget finished jobs after an hour (results are fetched within seconds normally).
+    const cutoff = Date.now() - 3600_000;
+    for (let i = imageQueue.length - 1; i >= 0; i--) if (imageQueue[i].finishedAt && imageQueue[i].finishedAt < cutoff) imageQueue.splice(i, 1);
+  }
 }
 
 function stop(p) {
@@ -714,10 +801,13 @@ async function status() {
     job,
     api: procView(procs.api),
     ui: procView(procs.ui),
+    img: { ...procView(procs.img), loaded: imageInfo.loaded, loading: imageInfo.loading, device: imageInfo.device, lowVram: imageInfo.lowVram },
+    imageJobs: { queued: imageQueue.filter((j) => j.status === 'queued').length, running: imageQueue.some((j) => j.status === 'running') },
     config: {
       autoStart: state.autoStart,
       autoRestart: state.autoRestart,
       uiPort: state.uiPort,
+      image: state.image,
       backend: state.backend,
       rocm: state.rocm,
       env: { ...state.env, ACESTEP_API_KEY: state.env.ACESTEP_API_KEY ? '••••••' : '' },
@@ -771,6 +861,13 @@ const routes = {
     if (body.autoStart !== undefined) state.autoStart = Boolean(body.autoStart);
     if (body.autoRestart !== undefined) state.autoRestart = Boolean(body.autoRestart);
     if (body.uiPort) state.uiPort = Number(body.uiPort);
+    if (body.image) {
+      const im = body.image;
+      if (im.enabled !== undefined) state.image.enabled = Boolean(im.enabled);
+      if (im.model) state.image.model = String(im.model).trim();
+      if (['auto', 'on', 'off'].includes(im.lowVram)) state.image.lowVram = im.lowVram;
+      if (im.idleMinutes) state.image.idleMinutes = Math.max(1, Math.min(240, Number(im.idleMinutes)));
+    }
     if (body.backend && ['auto', 'nvidia', 'amd', 'cpu'].includes(body.backend)) state.backend = body.backend;
     if (body.rocm) {
       if (body.rocm.gfx !== undefined) state.rocm.gfx = String(body.rocm.gfx).trim();
@@ -787,6 +884,20 @@ const routes = {
   'POST /api/restart': async () => { await stop(procs.api); procs.api.restarts = 0; start(procs.api); return procView(procs.api); },
   'POST /ui/start': async () => { start(procs.ui); return procView(procs.ui); },
   'POST /ui/stop': async () => { await stop(procs.ui); return procView(procs.ui); },
+  'POST /image/start': async () => { start(procs.img); return procView(procs.img); },
+  'POST /image/stop': async () => { await stop(procs.img); return procView(procs.img); },
+  'POST /image/restart': async () => { await stop(procs.img); procs.img.restarts = 0; start(procs.img); return procView(procs.img); },
+  'POST /image/install': async () => runJob('Install cover-art support', [['Adding cover-art support (diffusers)', installImageDeps]]),
+  'POST /image/generate': async (req) => {
+    if (!state.image.enabled) throw httpError(400, 'Cover art is turned off in the engine settings');
+    if (!isInstalled()) throw httpError(400, 'Install ACE-Step on the engine first (cover art uses the same Python environment)');
+    const body = await readJson(req);
+    if (!String(body.prompt || '').trim()) throw httpError(400, 'A prompt is required');
+    const j = { id: randomBytes(8).toString('hex'), status: 'queued', createdAt: Date.now(), request: body };
+    imageQueue.push(j);
+    runImageQueue();
+    return { jobId: j.id, position: imageQueue.filter((x) => x.status === 'queued').length };
+  },
   'POST /logs/clear': async () => { logs.length = 0; return { ok: true }; },
 };
 
@@ -882,6 +993,12 @@ const server = http.createServer(async (req, res) => {
       saveState();
       return send(200, { ok: true });
     }
+    if (url.pathname.startsWith('/image/jobs/') && req.method === 'GET') {
+      const j = imageQueue.find((x) => x.id === url.pathname.slice(12));
+      if (!j) return send(404, { error: 'No such image job (finished jobs are kept for an hour)' });
+      const position = j.status === 'queued' ? imageQueue.filter((x) => x.status === 'queued').indexOf(j) + 1 : 0;
+      return send(200, { id: j.id, status: j.status, error: j.error || null, position, ...(j.status === 'done' ? j.result : {}) });
+    }
     if (url.pathname === '/token' && req.method === 'GET' && who.kind === 'session') {
       return send(200, { token: state.token }); // shown on request in the dashboard (advanced)
     }
@@ -915,7 +1032,7 @@ server.listen(PORT, HOST, () => {
 
 async function shutdown() {
   log('manager', 'Shutting down');
-  await Promise.all([stop(procs.api), stop(procs.ui)]);
+  await Promise.all([stop(procs.api), stop(procs.ui), stop(procs.img)]);
   process.exit(0);
 }
 process.on('SIGINT', shutdown);

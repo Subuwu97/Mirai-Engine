@@ -33,6 +33,7 @@ Then open `http://<this-machine>:8010` (or the address Hexaris gives the app) an
 | Model settings | DiT + LM model, optional second DiT, port, listen address (0.0.0.0 by default), API key, written to `.env` and passed to the process |
 | Run | `uv run acestep-api`, health-checked, auto-start on boot, auto-restart on crash with backoff |
 | Web UI | `uv run acestep` on port 7860 (Gradio) for LoRA training |
+| Cover art | on-demand image model (diffusers) for Mirai Music's Cover Studio, one request at a time, unloads when idle |
 | Status | GPU name, VRAM, usage and temperature (nvidia-smi or rocm-smi); free disk space; install state; live logs (last 3000 lines) |
 
 ## AMD Radeon (ROCm)
@@ -60,6 +61,15 @@ Built-in Ryzen graphics are ignored, and the model is pinned to the discrete car
 **GFX override** (picked automatically for known cards): RDNA3 cards need it: `11.0.0` for RX 7900 XT/XTX and RX 9070 XT, `11.0.1` for RX 7800/7700 XT, `11.0.2` for RX 7600, and RX 6000 cards (e.g. 6700 XT) commonly use `10.3.0`. You can change it in Model settings. ROCm drivers must already work on the machine (`rocm-smi` should list the card). Windows ROCm needs Python 3.12, which the engine fetches through uv. The Windows ROCm route is less tested than Linux.
 
 Switching GPU type later? Stop the model, save the new type, then click **Reinstall**.
+
+## Cover art model 🎨
+
+Mirai Music's **Cover Studio** asks the engine for artwork. The engine runs a small image server (`image_server.py`, Python standard library + diffusers) inside ACE-Step's Python environment, so it reuses the same CUDA or ROCm PyTorch:
+
+- **Starts on demand** when Mirai Music requests a cover. It loads the model for the first image (the first time downloads about 7 GB from Hugging Face) and **unloads it after 10 idle minutes** (configurable).
+- **Low-VRAM mode** (automatic on cards under 14 GB, e.g. an RX 6700 XT) keeps only the active part of the model on the GPU. That's slower, but it leaves room for the music model.
+- **Default model:** `cagliostrolab/animagine-xl-4.0`, anime-focused and licensed under CreativeML Open RAIL++-M, which permits commercial use. Alternatives are SDXL 1.0 or any Hugging Face model in diffusers format.
+- **Install** adds `diffusers`, `accelerate` and `safetensors` (also re-added after an Update). The server listens on 127.0.0.1 only; Mirai Music reaches it through the engine's signed-in API (`POST /image/generate`, `GET /image/jobs/:id`).
 
 ## Options (`.env` or environment)
 

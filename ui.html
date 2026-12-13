@@ -82,7 +82,7 @@
   }
   .ll .t { color: #6b5f8a; margin-right: 8px; }
   .ll .s { display: inline-block; min-width: 62px; margin-right: 6px; color: var(--pink); }
-  .ll.api .s { color: var(--cyan); } .ll.ui .s { color: var(--green); } .ll.install .s { color: var(--amber); }
+  .ll.api .s { color: var(--cyan); } .ll.ui .s { color: var(--green); } .ll.install .s { color: var(--amber); } .ll.img .s { color: var(--purple); }
 
   .login { min-height: 100vh; display: grid; place-items: center; padding: 20px; }
   .login .card { width: min(440px, 100%); padding: 28px; }
@@ -251,6 +251,35 @@
             <a class="btn hidden" id="uiOpen" target="_blank" rel="noreferrer">Open ↗</a>
           </div>
         </div>
+        <form class="card" id="imgForm">
+          <div class="head"><h3>🎨 Cover-art model</h3><span id="imgPill" class="pill">…</span></div>
+          <p class="small muted" style="margin:0">Makes album and song covers for Mirai Music. It starts by itself when a cover is requested, loads the model for the first image (the first time downloads about 7 GB), and unloads it when idle so the music model keeps its GPU memory.</p>
+          <div class="form">
+            <label class="f"><span>Image model</span>
+              <select name="model">
+                <option value="cagliostrolab/animagine-xl-4.0">Animagine XL 4.0 · anime / kawaii (recommended)</option>
+                <option value="stabilityai/stable-diffusion-xl-base-1.0">SDXL 1.0 · general purpose</option>
+              </select>
+            </label>
+            <label class="f"><span>GPU memory</span>
+              <select name="lowVram">
+                <option value="auto">Auto (save VRAM on cards under 14 GB)</option>
+                <option value="on">Low-VRAM mode (slower, shares the GPU nicely)</option>
+                <option value="off">Full speed (needs about 8 GB free)</option>
+              </select>
+            </label>
+            <label class="f"><span>Unload after idle (minutes)</span><input name="idleMinutes" type="number" min="1" max="240" /></label>
+            <label class="f"><span>Or a custom model (Hugging Face id)</span><input name="customModel" placeholder="owner/model in diffusers format" /></label>
+          </div>
+          <label class="check"><input type="checkbox" name="enabled" /> Allow Mirai Music to make cover art</label>
+          <div class="small muted" id="imgLine"></div>
+          <div class="row" style="justify-content:flex-end">
+            <button type="button" class="btn" id="imgInstallBtn">⤓ Install support</button>
+            <button type="button" class="btn" id="imgStartBtn">▶ Start</button>
+            <button type="button" class="btn danger hidden" id="imgStopBtn">■ Stop</button>
+            <button class="btn primary" id="imgSave" disabled>Save</button>
+          </div>
+        </form>
         <div class="card">
           <h3>🔗 Connect Mirai Music</h3>
           <div class="small">ACE-Step address for <b>Settings → Connection</b>:</div>
@@ -297,6 +326,7 @@
             <button data-f="install">Install</button>
             <button data-f="api">Model</button>
             <button data-f="ui">Web UI</button>
+            <button data-f="img">Cover art</button>
           </div>
           <button class="link" id="logClear">Clear</button>
         </div>
@@ -504,6 +534,23 @@
     $('uiStartBtn').disabled = !st.installed || jobRunning;
     $('uiOpen').href = 'http://' + host + ':' + ui.port;
 
+    // Cover-art model
+    const img = st.img, ic = st.config.image || {};
+    const imgUp = ['running', 'starting', 'stopping'].includes(img.status);
+    setPill($('imgPill'), img.status === 'running' ? (img.loaded ? 'running' : 'ok') : img.status,
+      img.status === 'running' ? (img.loading ? 'Loading model…' : img.loaded ? 'Model loaded' : 'Ready (idle)') : (LABEL[img.status] || img.status));
+    $('imgLine').textContent = (st.imageJobs.running ? 'Making a cover now' : '') + (st.imageJobs.queued ? ' · ' + st.imageJobs.queued + ' waiting' : '') +
+      (img.lastError ? ' · last exit: ' + img.lastError : '') + (img.device ? ' · ' + img.device + (img.lowVram ? ' (low-VRAM)' : '') : '');
+    show($('imgStartBtn'), !imgUp); show($('imgStopBtn'), imgUp);
+    $('imgStartBtn').disabled = !st.installed || jobRunning; $('imgInstallBtn').disabled = !st.installed || jobRunning;
+    if (!imgDirty) {
+      const f = $('imgForm').elements;
+      const known = [...f.model.options].some((o) => o.value === ic.model);
+      f.model.value = known ? ic.model : 'cagliostrolab/animagine-xl-4.0';
+      f.customModel.value = known ? '' : (ic.model || '');
+      f.lowVram.value = ic.lowVram || 'auto'; f.idleMinutes.value = ic.idleMinutes || 10; f.enabled.checked = ic.enabled !== false;
+    }
+
     // Connect info
     $('connAce').textContent = 'http://' + host + ':' + (env.ACESTEP_API_PORT || 8001);
     $('connEngine').textContent = location.origin;
@@ -581,6 +628,25 @@
   document.querySelectorAll('[data-copy]').forEach((b) => b.onclick = async () => {
     try { await navigator.clipboard.writeText($(b.dataset.copy).textContent); toast('Copied'); } catch { toast('Copy failed, select it manually'); }
   });
+
+  // ---------- cover-art model ----------
+  let imgDirty = false;
+  $('imgForm').addEventListener('input', () => { imgDirty = true; $('imgSave').disabled = false; });
+  $('imgForm').onsubmit = async (e) => {
+    e.preventDefault();
+    const f = e.currentTarget.elements;
+    const image = { model: f.customModel.value.trim() || f.model.value, lowVram: f.lowVram.value, idleMinutes: Number(f.idleMinutes.value) || 10, enabled: f.enabled.checked };
+    try {
+      await call('PUT', '/config', { image });
+      imgDirty = false; $('imgSave').disabled = true;
+      toast(st && st.img.status === 'running' ? 'Saved. Restarting the cover-art model…' : 'Saved ✓');
+      if (st && st.img.status === 'running') await call('POST', '/image/restart');
+      refresh();
+    } catch (err) { toast('⚠ ' + err.message); }
+  };
+  $('imgStartBtn').onclick = (e) => action('/image/start', 'Starting the cover-art model…', e.currentTarget);
+  $('imgStopBtn').onclick = (e) => action('/image/stop', 'Cover-art model stopped', e.currentTarget);
+  $('imgInstallBtn').onclick = (e) => action('/image/install', 'Installing cover-art support. Watch the log', e.currentTarget);
 
   // ---------- logs ----------
   async function pollLogs() {
