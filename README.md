@@ -25,6 +25,25 @@ Then open `http://<this-machine>:8010` (or the address Hexaris gives the app) an
 
 **On Hexaris:** deploy this repo as a Node app with start command `node server.js`. It uses the port Hexaris assigns (`PORT`). In Mirai Music, enter the address Hexaris gives the app, not `:8010`. Keep `engine-data/` on persistent storage, because that's where ACE-Step and its models are installed. Or set `ACE_DIR` to a folder on your big drive, e.g. `/mnt/Fukuoka/ACE-Step-1.5`.
 
+## Windows 🪟
+
+Double-click **`start-engine.bat`**. It:
+- offers to install **Node.js** (20+) and **Git** with winget if they're missing; the engine installs `uv` and Python itself
+- loads `.env` (PORT, ENGINE_DATA, …), starts the engine, and opens the dashboard at `http://localhost:8010`
+- restarts the engine if it crashes; close the window or press Ctrl+C to stop
+
+More options (from PowerShell in this folder, or after the `.bat`):
+
+| | |
+|---|---|
+| `.\start-engine.ps1 -Port 8020` | use another port |
+| `.\start-engine.ps1 -OpenFirewall` | let Mirai Music on other PCs connect (opens the dashboard port and ACE-Step's 8001 on private networks; asks for admin) |
+| `.\start-engine.ps1 -InstallStartup` | start hidden whenever you sign in (Task Scheduler), logging to `engine.log` |
+| `.\start-engine.ps1 -RemoveStartup` | undo that |
+| `stop-engine.bat` / `.\start-engine.ps1 -Stop` | stop the engine **and** the model processes it started |
+
+**GPU support on Windows:** NVIDIA cards work as on Linux. AMD Radeon cards aren't supported on native Windows yet (PyTorch's ROCm builds for Windows are still previews), so the engine falls back to the CPU, which is very slow. For a Radeon such as an RX 7900 XTX, run the engine on Linux, or under WSL2 on Windows, where ROCm supports the RX 7900 series.
+
 ## What it does
 
 | | |
