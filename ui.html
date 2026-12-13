@@ -164,6 +164,7 @@
         <div class="big" id="apiModel">—</div>
         <div class="small muted" id="apiLine"></div>
         <div id="trainBox" class="note info hidden"></div>
+        <div id="oomBox" class="note warn hidden"></div>
         <div class="row">
           <button class="btn primary" id="startBtn">▶ Start</button>
           <button class="btn hidden" id="restartBtn">↻ Restart</button>
@@ -223,6 +224,13 @@
               <option>acestep-v15-xl-turbo</option><option>acestep-v15-xl-sft</option><option>acestep-v15-xl-base</option>
             </select>
           </label>
+          <label class="f"><span>GPU memory</span>
+            <select name="MIRAI_MEMORY">
+              <option value="auto">Auto (recommended)</option>
+              <option value="save">Save memory · 8–12 GB cards, a bit slower</option>
+              <option value="off">Keep everything on the GPU · 20 GB+</option>
+            </select>
+          </label>
           <label class="f"><span>API port</span><input name="ACESTEP_API_PORT" type="number" min="1" max="65535" /></label>
           <label class="f"><span>Listen on</span>
             <select name="ACESTEP_API_HOST">
@@ -234,6 +242,7 @@
         </div>
         <label class="check"><input type="checkbox" name="autoStart" /> Start the model automatically when the engine starts</label>
         <label class="check"><input type="checkbox" name="autoRestart" /> Restart it automatically if it crashes</label>
+        <div id="fitNote" class="note warn hidden"></div>
         <div class="row" style="justify-content:flex-end">
           <span id="cfgRestartNote" class="small muted hidden">Restart the model to apply.</span>
           <button type="button" class="btn hidden" id="cfgRestartBtn">↻ Restart now</button>
@@ -475,6 +484,11 @@
     show($('welcome'), !st.installed || api.status === 'stopped');
     $('aceAddr').textContent = 'http://' + host + ':' + (env.ACESTEP_API_PORT || 8001);
 
+    // Ran out of GPU memory recently?
+    const oomRecent = st.oomAt && Date.now() - st.oomAt < 30 * 60_000;
+    show($('oomBox'), oomRecent);
+    if (oomRecent) $('oomBox').innerHTML = '⚠ <b>The GPU ran out of memory.</b> The models you picked don\'t fit together. Under Model settings: pick <b>acestep-v15-turbo</b>, LM <b>0.6B</b>, <b>no second audio model</b>, and GPU memory <b>Save memory</b>. Then restart the model.' + (st.img && st.img.loaded ? ' The cover-art model is loaded on this GPU too, so stop it while making songs.' : '');
+
     // Style training (started from Mirai Music)
     const tr = st.training;
     show($('trainBox'), Boolean(tr));
@@ -681,6 +695,25 @@
 
   // ---------- boot ----------
   boot();
+  // Rough VRAM needed by the chosen models (GB, bf16 weights + working room), from ACE-Step's own tables.
+  const DIT_GB = (m) => !m ? 0 : /xl/.test(m) ? 9.5 : 4.8;
+  const LM_GB = { 'acestep-5Hz-lm-0.6B': 1.4, 'acestep-5Hz-lm-1.7B': 3.6, 'acestep-5Hz-lm-4B': 8.5 };
+  function checkFit() {
+    const f = $('cfgForm'); if (!f || !st || !st.gpu || !st.gpu.gpus || !st.gpu.gpus.length) return;
+    const g = st.gpu.gpus.filter((x) => !x.integrated)[0] || st.gpu.gpus[0];
+    const vram = (g.memTotalMB || 0) / 1024; if (!vram) return;
+    const mode = f.MIRAI_MEMORY.value;
+    const parts = [DIT_GB(f.ACESTEP_CONFIG_PATH.value), LM_GB[f.ACESTEP_LM_MODEL_PATH.value] || 0, DIT_GB(f.ACESTEP_CONFIG_PATH2.value)];
+    // With offloading, only the biggest piece has to sit on the GPU at once.
+    const need = mode === 'save' ? Math.max(...parts) + 1.5 : mode === 'auto' && vram < 20 ? Math.max(parts[0] + parts[2], parts[1]) + parts[0] * 0.3 + 1 : parts.reduce((a, b) => a + b, 0) + 1.5;
+    const tight = need > vram * 0.92;
+    show($('fitNote'), tight);
+    if (tight) $('fitNote').innerHTML = '⚠ These models need about <b>' + need.toFixed(1) + ' GB</b>, but your GPU has <b>' + vram.toFixed(1) + ' GB</b>, so it will probably run out of memory. ' +
+      (vram <= 13 ? 'For a ' + Math.round(vram) + ' GB card: <b>acestep-v15-turbo</b> or <b>sft</b>, LM <b>0.6B</b> or <b>1.7B</b>, no second model, GPU memory <b>Save memory</b>.' : 'Pick a smaller LM, drop the second model, or use Save memory.');
+  }
+  document.addEventListener('change', (e) => { if (e.target.form && e.target.form.id === 'cfgForm') checkFit(); });
+  setInterval(checkFit, 3000);
+
 })();
 </script>
 </body>

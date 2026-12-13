@@ -71,6 +71,15 @@ Mirai Music's **Cover Studio** asks the engine for artwork. The engine runs a sm
 - **Default model:** `cagliostrolab/animagine-xl-4.0`, anime-focused and licensed under CreativeML Open RAIL++-M, which permits commercial use. Alternatives are SDXL 1.0 or any Hugging Face model in diffusers format.
 - **Install** adds `diffusers`, `accelerate` and `safetensors` (also re-added after an Update). The server listens on 127.0.0.1 only; Mirai Music reaches it through the engine's signed-in API (`POST /image/generate`, `GET /image/jobs/:id`).
 
+## GPU memory 🧠
+
+**Model settings → GPU memory:**
+- **Auto** (default): ACE-Step moves idle parts to system RAM on cards under 20 GB.
+- **Save memory:** keeps the music model and planner in RAM until each is needed. Use this on 8–12 GB cards such as an RX 6700 XT or RTX 3060. It's a bit slower but much less likely to run out.
+- **Keep everything on the GPU:** fastest, for 20 GB+ cards.
+
+The dashboard warns when your chosen models probably won't fit. If ACE-Step does run out of memory, a notice explains the fix. For a **12 GB card**, use `acestep-v15-turbo` (or `sft`), LM `0.6B` or `1.7B`, **no second audio model**, and Save memory. XL models need 16 GB+ in practice. The cover-art model shares the GPU too, so don't make covers while making songs on small cards.
+
 ## Style training (LoRA) 🧬
 
 Mirai Music's **My styles** tab trains a LoRA on your own songs here. Each job:

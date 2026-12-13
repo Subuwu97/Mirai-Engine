@@ -10,7 +10,7 @@ import { spawn, execFile } from 'node:child_process';
 import { randomBytes, timingSafeEqual, scryptSync, createHash } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 
-const VERSION = '0.5.0';
+const VERSION = '0.5.1';
 const IS_WIN = process.platform === 'win32';
 // Hosting platforms (Hexaris, Docker panels…) hand the app its port in PORT — that has to win.
 const PORT = Number(process.env.PORT || process.env.ENGINE_PORT || 8010);
@@ -31,6 +31,7 @@ const DEFAULT_ENV = {
   ACESTEP_API_HOST: '0.0.0.0',
   ACESTEP_API_PORT: '8001',
   ACESTEP_API_KEY: '',
+  MIRAI_MEMORY: 'auto', // auto | save | off (translated to ACE-Step offload flags)
 };
 const EDITABLE_ENV = [...Object.keys(DEFAULT_ENV), 'ACESTEP_CONFIG_PATH2', 'ACESTEP_CONFIG_PATH3'];
 
@@ -75,6 +76,7 @@ let logSeq = 0;
 function log(src, text) {
   for (const line of String(text).replace(/\r/g, '\n').split('\n')) {
     if (!line.trim()) continue;
+    if (src === 'api' && /out of memory|OutOfMemoryError|HIP error: out of memory/i.test(line)) lastOom = Date.now();
     logs.push({ n: ++logSeq, t: Date.now(), src, text: line.slice(0, 2000) });
   }
   if (logs.length > LOG_MAX) logs.splice(0, logs.length - LOG_MAX);
@@ -265,7 +267,7 @@ async function writeAceEnv() {
     return !managed.has(k) && l.trim() !== '# --- managed by Mirai Engine ---';
   });
   while (kept.length && !kept[kept.length - 1].trim()) kept.pop();
-  const block = ['# --- managed by Mirai Engine ---', ...Object.entries(state.env).filter(([, v]) => v !== '').map(([k, v]) => `${k}=${v}`)];
+  const block = ['# --- managed by Mirai Engine ---', ...Object.entries(state.env).filter(([k, v]) => v !== '' && !k.startsWith('MIRAI_')).map(([k, v]) => `${k}=${v}`)];
   await fsp.writeFile(file, [...kept, ...(kept.length ? [''] : []), ...block, ''].join('\n'));
 }
 
@@ -476,9 +478,27 @@ function launchCommand(p) {
   return { cmd: findUv(), args: p.args };
 }
 
+/**
+ * GPU memory mode → ACE-Step flags.
+ *  auto: ACE-Step decides (it offloads idle parts to RAM on GPUs under 20 GB)
+ *  save: keep the music model and planner in RAM until they're needed (slower, fits 8–12 GB cards)
+ *  off:  keep everything on the GPU (fastest, needs lots of VRAM)
+ */
+function memoryEnv() {
+  const env = { PYTORCH_CUDA_ALLOC_CONF: 'expandable_segments:True', PYTORCH_HIP_ALLOC_CONF: 'expandable_segments:True' };
+  const mode = state.env.MIRAI_MEMORY || 'auto';
+  if (mode === 'save') Object.assign(env, { ACESTEP_OFFLOAD_TO_CPU: 'true', ACESTEP_OFFLOAD_DIT_TO_CPU: 'true', ACESTEP_LM_OFFLOAD_TO_CPU: 'true' });
+  if (mode === 'off') Object.assign(env, { ACESTEP_OFFLOAD_TO_CPU: 'false', ACESTEP_OFFLOAD_DIT_TO_CPU: 'false', ACESTEP_LM_OFFLOAD_TO_CPU: 'false' });
+  return env;
+}
+
+// Out-of-memory errors from ACE-Step, surfaced on the dashboard with a fix.
+let lastOom = 0;
+
 function processEnv(p) {
   const env = { ...process.env, ...(state.installedBackend === 'amd' ? rocmEnv() : {}) };
   for (const [k, v] of Object.entries(state.env)) if (v !== '') env[k] = v; else delete env[k];
+  Object.assign(env, memoryEnv());
   if (p.name === 'ui') {
     env.GRADIO_SERVER_NAME = '0.0.0.0';
     env.GRADIO_SERVER_PORT = String(state.uiPort);
@@ -1025,6 +1045,7 @@ async function status() {
     api: procView(procs.api),
     ui: procView(procs.ui),
     img: { ...procView(procs.img), loaded: imageInfo.loaded, loading: imageInfo.loading, device: imageInfo.device, lowVram: imageInfo.lowVram },
+    oomAt: lastOom || null,
     training: (() => { const a = activeTraining(); return a ? { id: a.id, name: a.name, status: a.status, stage: a.stage, progress: a.progress } : null; })(),
     imageJobs: { queued: imageQueue.filter((j) => j.status === 'queued').length, running: imageQueue.some((j) => j.status === 'running') },
     config: {
