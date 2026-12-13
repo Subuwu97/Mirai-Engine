@@ -10,7 +10,7 @@ import { spawn, execFile } from 'node:child_process';
 import { randomBytes, timingSafeEqual, scryptSync, createHash } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 
-const VERSION = '0.7.11';
+const VERSION = '0.7.12';
 const IS_WIN = process.platform === 'win32';
 // Hosting platforms (Hexaris, Docker panels…) hand the app its port in PORT — that has to win.
 const PORT = Number(process.env.PORT || process.env.ENGINE_PORT || 8010);
@@ -1157,6 +1157,22 @@ function modelDiedReason(fromSeq, err) {
   return `Lost contact with the model (${err.cause?.code || err.message}). See the engine log.`;
 }
 
+/** Loss became NaN: switch on the next fix and say what to do. */
+function nanAdvice() {
+  const amd = state.installedBackend === 'amd';
+  const attnAuto = (state.env.MIRAI_ATTN || 'auto') === 'auto';
+  if (attnAuto && !state.attnSafeAuto) {
+    state.attnSafeAuto = true; saveState();
+    log('manager', '⚠ Training loss became NaN. Turning on safe attention (the fast attention kernels give wrong results on some AMD GPUs).');
+    return 'Training broke: the loss became NaN (the GPU calculated something wrong). Safe attention is now on, which fixes this on many AMD cards. Click Retry.';
+  }
+  const dtype = state.env.MIRAI_TRAIN_DTYPE || 'bfloat16';
+  if (amd && dtype !== 'float32') {
+    return `Training broke: the loss became NaN even with safe attention, in ${dtype}. Try Training precision float32 in the engine settings (needs about twice the GPU memory), run 🩺 Test GPU to check the GPU's math, or train on a GPU with better ROCm support.`;
+  }
+  return 'Training broke: the loss became NaN. Run 🩺 Test GPU on the engine dashboard. If basic math fails there, the ROCm PyTorch build doesn\'t fit this GPU or driver.';
+}
+
 /** Wait until the ACE-Step API answers after a (re)start. */
 async function waitForApi(timeoutMs) {
   const until = Date.now() + timeoutMs;
@@ -1237,7 +1253,8 @@ async function runTraining(j) {
     });
     let seenTraining = false;
     const trainStartAt = Date.now();
-    let statusFails = 0;
+    let statusFails = 0, nanCount = 0;
+    const trainLogFrom = logSeq;
     for (;;) {
       await sleep(3000);
       if (j.stopRequested && !j.stopSent) { j.stopSent = true; aceApi('POST', '/v1/training/stop').catch(() => {}); }
@@ -1247,9 +1264,9 @@ async function runTraining(j) {
         statusFails = 0;
       } catch (err) {
         // ACE-Step's status page only fails (HTTP 500) when the loss became NaN/Infinity: it can't put that into JSON.
-        if (/HTTP 500/.test(err.message) && ++statusFails >= 2) {
+        if (/HTTP 500/.test(err.message) && ++statusFails >= 3) {
           aceApi('POST', '/v1/training/stop').catch(() => {});
-          throw new Error(`Training broke: the loss became NaN (numbers overflowed). This happens when training in float16. Training precision is ${state.installedBackend === 'amd' ? (state.env.MIRAI_TRAIN_DTYPE || 'bfloat16') : 'the model default'} now. Click Retry${state.installedBackend === 'amd' && state.env.MIRAI_TRAIN_DTYPE === 'float16' ? ' after setting Training precision to bfloat16' : ''}.`);
+          throw new Error(`ACE-Step's training status keeps failing (HTTP 500). ${explainPreprocessFailure(trainLogFrom).replace(/^.*?Reason from ACE-Step: /, 'Last error: ')}`);
         }
         if (/HTTP 500/.test(err.message)) continue;
         throw err;
@@ -1263,6 +1280,13 @@ async function runTraining(j) {
         stage: st.status || 'Training', progress: 0.15 + 0.85 * Math.min(1, epoch / s.epochs),
         lossHistory: lossHistory.map((h) => (Array.isArray(h) ? h[1] : typeof h === 'object' ? h.loss : h)).filter((x) => typeof x === 'number'),
       });
+      // Loss turned NaN/Infinity (readable since the JSON fix in pyhooks): the GPU's math broke. Stop and fix the likely cause.
+      const lossBad = typeof st.current_loss === 'string' && /nan|inf/i.test(st.current_loss);
+      if (lossBad && ++nanCount >= 2) {
+        aceApi('POST', '/v1/training/stop').catch(() => {});
+        throw new Error(nanAdvice());
+      }
+      if (!lossBad) nanCount = 0;
       // ACE-Step reports some failures only as a status text starting with ❌ (with no error field)
       const failText = typeof st.status === 'string' && /^\s*(?:❌|Error|Failed)/i.test(st.status) ? st.status.replace(/^\s*❌\s*/, '') : null;
       if (!st.is_training && failText) throw new Error(failText);

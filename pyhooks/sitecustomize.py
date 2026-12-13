@@ -146,8 +146,40 @@ if os.environ.get("MIRAI_ACE_FIXES") == "1":
         mod.build_context_latents = build_context_latents
         print("[mirai] Fixed ACE-Step training prep (CPU/GPU mix-up in build_context_latents)", flush=True)
 
+    def _fix_json(mod):
+        # ACE-Step replies can contain NaN/Infinity floats or raw tensors (e.g. the training loss), which can't be
+        # turned into JSON, so the whole status page answers HTTP 500 and nobody can see what happened.
+        # Make them encodable: NaN -> "NaN", tensors/numpy values -> plain numbers.
+        import math
+
+        orig = mod.jsonable_encoder
+
+        def clean(o, depth=0):
+            if depth > 40:
+                return o
+            if isinstance(o, float):
+                return o if math.isfinite(o) else ("NaN" if o != o else ("Infinity" if o > 0 else "-Infinity"))
+            if isinstance(o, dict):
+                return {k: clean(v, depth + 1) for k, v in o.items()}
+            if isinstance(o, (list, tuple)):
+                return [clean(v, depth + 1) for v in o]
+            mod_name = type(o).__module__ or ""
+            if (mod_name.startswith("torch") or mod_name.startswith("numpy")) and hasattr(o, "tolist"):
+                try:
+                    size = o.numel() if hasattr(o, "numel") else getattr(o, "size", 1)
+                    return clean(o.item() if size == 1 else o.tolist(), depth + 1)
+                except Exception:
+                    return str(o)
+            return o
+
+        def jsonable_encoder(obj, *args, **kwargs):
+            return orig(clean(obj), *args, **kwargs)
+
+        mod.jsonable_encoder = jsonable_encoder
+
     _POST_IMPORT = {
         "acestep.training.dataset_builder_modules.preprocess_context": _fix_context_latents,
+        "fastapi.encoders": _fix_json,
     }
 
     class _MiraiPostImport(importlib.abc.MetaPathFinder):
