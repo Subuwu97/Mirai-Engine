@@ -101,16 +101,26 @@ If the dashboard disconnects mid-song and the model is off afterwards, the syste
 - the model process is marked as the one to kill first, so the engine itself stays up and restarts the model
 - the dashboard shows RAM free, any service memory limit, and why the last run ended
 
-On Hexaris, add these lines to the same drop-in you made for the GPU so a killed model doesn't take the engine with it, and so the service isn't capped:
+On Hexaris, add these lines to the same drop-in you made for the GPU. They let a killed model leave the engine running, and **cap** the engine so it can never starve the rest of the server (adjust 12G to your RAM minus about 4 GB):
 
 ```bash
 sudo tee -a /etc/systemd/system/hexaris-node-mirai-engine.service.d/gpu.conf >/dev/null <<'CONF'
 OOMPolicy=continue
-MemoryMax=infinity
-MemoryHigh=infinity
+MemoryHigh=11G
+MemoryMax=12G
+CPUWeight=20
 CONF
 sudo systemctl daemon-reload && sudo systemctl restart hexaris-node-mirai-engine
 ```
+
+Don't use `MemoryMax=infinity`: the engine can then take all of the server's RAM, and Hexaris and SSH stop responding.
+
+**Built-in protection (0.7.1+):**
+- the model runs at low priority (nice 15) and uses at most half the CPU cores (`ENGINE_CPU_SHARE`, default 0.5)
+- a RAM guard stops the model when free RAM drops below about 6% (at least 1 GB)
+- Auto memory mode only steps down as far as *GPU + RAM*. The CPU modes are only used when picked by hand.
+- after an unexpected stop, the model isn't auto-started on the next boot
+- **safe mode:** create `engine-data/safe-mode` (or set `ENGINE_SAFE_MODE=1`), and the engine starts without starting the model
 
 Check what happened last time: `journalctl -u hexaris-node-mirai-engine -n 80` and `sudo dmesg -T | grep -i -E "oom|killed process"`.
 

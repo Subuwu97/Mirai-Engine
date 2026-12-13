@@ -10,7 +10,7 @@ import { spawn, execFile } from 'node:child_process';
 import { randomBytes, timingSafeEqual, scryptSync, createHash } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 
-const VERSION = '0.7.0';
+const VERSION = '0.7.1';
 const IS_WIN = process.platform === 'win32';
 // Hosting platforms (Hexaris, Docker panels…) hand the app its port in PORT — that has to win.
 const PORT = Number(process.env.PORT || process.env.ENGINE_PORT || 8010);
@@ -50,7 +50,7 @@ function loadState() {
     installedBackend: s.installedBackend ?? null,
     rocm: { gfx: '', device: '', torchIndex: '', ...(s.rocm || {}) },
     env: { ...DEFAULT_ENV, ...(s.env || {}) },
-    memLevel: Number(s.memLevel) || 0,
+    memLevel: Math.min(Number(s.memLevel) || 0, 1), // older versions could store the CPU levels
     vaeCpuAuto: Boolean(s.vaeCpuAuto),
     attnSafeAuto: Boolean(s.attnSafeAuto),
     lastSelftest: s.lastSelftest || null,
@@ -506,7 +506,9 @@ const MEM_LEVELS = [
 function memoryEnv() {
   const env = { PYTORCH_CUDA_ALLOC_CONF: 'expandable_segments:True', PYTORCH_HIP_ALLOC_CONF: 'expandable_segments:True' };
   const mode = state.env.MIRAI_MEMORY || 'auto';
-  if (mode === 'auto') Object.assign(env, MEM_LEVELS[Math.min(state.memLevel || 0, MEM_LEVELS.length - 1)].env);
+  if (mode === 'auto') Object.assign(env, MEM_LEVELS[Math.min(state.memLevel || 0, 1)].env);
+  if (mode === 'cpu-planner') Object.assign(env, MEM_LEVELS[2].env);
+  if (mode === 'cpu') Object.assign(env, MEM_LEVELS[3].env);
   if (mode === 'save') Object.assign(env, MEM_LEVELS[1].env);
   // Audio decode (VAE): on AMD a GPU decode can produce NaN = silent songs; the CPU is slower but always right.
   const vae = state.env.MIRAI_VAE || 'auto';
@@ -531,7 +533,13 @@ function onGpuOom() {
   if ((state.env.MIRAI_MEMORY || 'auto') !== 'auto') return;
   if (Date.now() - oomStepAt < 20_000) return; // one step per incident (the traceback is many lines)
   const level = state.memLevel || 0;
-  if (level >= MEM_LEVELS.length - 1) return;
+  // Auto only goes as far as "GPU + RAM". The CPU modes load the whole server and are only used when picked by hand.
+  if (level >= 1) {
+    oomStepAt = Date.now();
+    log('manager', '⚠ The GPU ran out of memory again, even with models waiting in RAM. Stopping the model instead of moving it to the CPU (that can overload the whole server). Pick a smaller model or LM 0.6B, or AMD precision float16.');
+    stop(procs.api).catch(() => {});
+    return;
+  }
   oomStepAt = Date.now();
   state.memLevel = level + 1;
   saveState();
@@ -543,11 +551,16 @@ function onGpuOom() {
 }
 let lastRamKill = 0;
 
+const cpuBudget = () => Math.max(1, Math.floor(os.cpus().length * (Number(process.env.ENGINE_CPU_SHARE) || 0.5)));
+
 function processEnv(p) {
   const env = { ...process.env, ...(state.installedBackend === 'amd' ? rocmEnv() : {}) };
   for (const [k, v] of Object.entries(state.env)) if (v !== '') env[k] = v; else delete env[k];
   Object.assign(env, memoryEnv());
   env.PYTHONPATH = [PYHOOKS_DIR, env.PYTHONPATH].filter(Boolean).join(path.delimiter);
+  // Never let the model take every CPU core: leave room for the OS, Hexaris and other apps.
+  const threads = String(Math.max(1, Math.min(cpuBudget(), os.cpus().length - 2)));
+  for (const k of ['OMP_NUM_THREADS', 'MKL_NUM_THREADS', 'OPENBLAS_NUM_THREADS', 'NUMEXPR_NUM_THREADS', 'TORCH_NUM_THREADS']) env[k] = threads;
   if (p.name === 'ui') {
     env.GRADIO_SERVER_NAME = '0.0.0.0';
     env.GRADIO_SERVER_PORT = String(state.uiPort);
@@ -582,6 +595,8 @@ function start(p, { fromJob = false } = {}) {
   // If RAM runs out, let the kernel pick the model process instead of the engine, so the
   // dashboard (and your sign-in) survive and we can restart the model.
   if (process.platform === 'linux' && child.pid) try { fs.writeFileSync(`/proc/${child.pid}/oom_score_adj`, '900'); } catch { /* not allowed: fine */ }
+  // Lower priority than everything else, so the server stays responsive while songs generate.
+  if (child.pid) try { os.setPriority(child.pid, 15); } catch { /* fine */ }
   child.stdout.on('data', (d) => log(p.name, d));
   child.stderr.on('data', (d) => log(p.name, d));
   child.on('error', (err) => { p.lastError = err.message; log('manager', `${p.name}: ${err.message}`); });
@@ -1262,6 +1277,21 @@ let lastUnexpectedExit = null;
   const prev = (() => { try { return JSON.parse(fs.readFileSync(ALIVE_FILE, 'utf8')); } catch { return null; } })();
   if (prev) lastUnexpectedExit = { at: prev.t, availableMB: prev.availableMB, generating: prev.generating, version: prev.version };
 }
+let ramGuardAt = 0;
+function ramGuard() {
+  const m = memoryInfo();
+  const floor = Number(process.env.ENGINE_RAM_FLOOR_MB) || Math.max(1024, Math.round(m.totalMB * 0.06)); // keep at least ~6% (min 1 GB) free for the system
+  if (m.availableMB >= floor) return;
+  const running = [procs.api, procs.img, procs.ui].filter((p) => p.child);
+  if (!running.length || Date.now() - ramGuardAt < 15_000) return;
+  ramGuardAt = Date.now(); lastRamKill = Date.now();
+  log('manager', `⚠ Server RAM almost full (${(m.availableMB / 1024).toFixed(1)} GB free of ${(m.totalMB / 1024).toFixed(1)} GB). Stopping the model to keep the server responsive. Use a smaller model or LM, or turn off Save memory.`);
+  for (const p of running) {
+    p.wanted = false; clearTimeout(p.restartTimer);
+    try { process.kill(-p.child.pid, 'SIGKILL'); } catch { try { p.child.kill('SIGKILL'); } catch { /* gone */ } }
+  }
+}
+
 function heartbeat() {
   const m = memoryInfo();
   try { fs.writeFileSync(ALIVE_FILE, JSON.stringify({ t: Date.now(), pid: process.pid, version: VERSION, availableMB: m.availableMB, generating: procs.api.status === 'running' })); } catch { /* ignore */ }
@@ -1548,8 +1578,14 @@ server.listen(PORT, HOST, () => {
   log('manager', `RAM: ${(m.availableMB / 1024).toFixed(1)} of ${(m.totalMB / 1024).toFixed(1)} GB free` + (m.limitMB ? ` · service memory limit ${(m.limitMB / 1024).toFixed(1)} GB` : ''));
   heartbeat();
   setInterval(heartbeat, 5000).unref();
+  if (process.platform === 'linux') setInterval(ramGuard, 2000).unref();
   if (!(state.autoStart && isInstalled())) freeGpu('at engine start').catch(() => {});
-  if (state.autoStart && isInstalled() && state.installedBackend !== effectiveBackend()) {
+  const safeMode = process.env.ENGINE_SAFE_MODE === '1' || fs.existsSync(path.join(DATA, 'safe-mode'));
+  if (state.autoStart && safeMode) {
+    log('manager', 'Safe mode (ENGINE_SAFE_MODE or engine-data/safe-mode): not starting the model automatically.');
+  } else if (state.autoStart && lastUnexpectedExit) {
+    log('manager', '⚠ Not starting the model automatically because the engine stopped unexpectedly last time. Check the settings, then click Start.');
+  } else if (state.autoStart && isInstalled() && state.installedBackend !== effectiveBackend()) {
     log('manager', `Not auto-starting: ACE-Step is installed for ${state.installedBackend} but this machine needs ${effectiveBackend()}. Use Reinstall.`);
   } else if (state.autoStart && isInstalled()) {
     cleanStart(procs.api).catch((e) => log('manager', `Auto-start failed: ${e.message}`));

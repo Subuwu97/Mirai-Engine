@@ -231,9 +231,11 @@
           </label>
           <label class="f"><span>GPU memory</span>
             <select name="MIRAI_MEMORY">
-              <option value="auto">Auto · uses RAM/CPU by itself if the GPU runs out (recommended)</option>
+              <option value="auto">Auto · uses system RAM if the GPU runs out (recommended)</option>
               <option value="save">Save memory · 8–12 GB cards, a bit slower</option>
               <option value="off">Keep everything on the GPU · 20 GB+</option>
+              <option value="cpu-planner">Planner on CPU · heavy on the server's CPU and RAM</option>
+              <option value="cpu">CPU only · very slow, uses most of the server</option>
             </select>
           </label>
           <label class="f"><span>Decode audio on</span>
