@@ -10,7 +10,7 @@ import { spawn, execFile } from 'node:child_process';
 import { randomBytes, timingSafeEqual, scryptSync, createHash } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 
-const VERSION = '0.6.0';
+const VERSION = '0.6.1';
 const IS_WIN = process.platform === 'win32';
 // Hosting platforms (Hexaris, Docker panels…) hand the app its port in PORT — that has to win.
 const PORT = Number(process.env.PORT || process.env.ENGINE_PORT || 8010);
@@ -32,6 +32,8 @@ const DEFAULT_ENV = {
   ACESTEP_API_PORT: '8001',
   ACESTEP_API_KEY: '',
   MIRAI_MEMORY: 'auto', // auto | save | off (translated to ACE-Step offload flags)
+  MIRAI_VAE: 'auto',     // where audio is decoded: auto (GPU, CPU after a silent result) | gpu | cpu
+  MIRAI_ROCM_DTYPE: 'float32', // AMD only: float32 (safest) | float16 (half the memory)
 };
 const EDITABLE_ENV = [...Object.keys(DEFAULT_ENV), 'ACESTEP_CONFIG_PATH2', 'ACESTEP_CONFIG_PATH3'];
 
@@ -48,6 +50,7 @@ function loadState() {
     rocm: { gfx: '', device: '', torchIndex: '', ...(s.rocm || {}) },
     env: { ...DEFAULT_ENV, ...(s.env || {}) },
     memLevel: Number(s.memLevel) || 0,
+    vaeCpuAuto: Boolean(s.vaeCpuAuto),
     users: Array.isArray(s.users) ? s.users : [],   // [{ username, hash, createdAt }]
     // Cover-art image model (diffusers), loaded on demand next to ACE-Step
     image: { enabled: true, model: 'cagliostrolab/animagine-xl-4.0', lowVram: 'auto', idleMinutes: 10, port: 8002, ...(s.image || {}) },
@@ -500,6 +503,11 @@ function memoryEnv() {
   const mode = state.env.MIRAI_MEMORY || 'auto';
   if (mode === 'auto') Object.assign(env, MEM_LEVELS[Math.min(state.memLevel || 0, MEM_LEVELS.length - 1)].env);
   if (mode === 'save') Object.assign(env, MEM_LEVELS[1].env);
+  // Audio decode (VAE): on AMD a GPU decode can produce NaN = silent songs; the CPU is slower but always right.
+  const vae = state.env.MIRAI_VAE || 'auto';
+  if (vae === 'cpu' || (vae === 'auto' && state.vaeCpuAuto)) env.ACESTEP_VAE_ON_CPU = '1';
+  if (vae === 'gpu') env.ACESTEP_VAE_ON_CPU = '0';
+  if (state.installedBackend === 'amd') env.ACESTEP_ROCM_DTYPE = state.env.MIRAI_ROCM_DTYPE === 'float16' ? 'float16' : 'float32';
   if (mode === 'off') Object.assign(env, { ACESTEP_OFFLOAD_TO_CPU: 'false', ACESTEP_OFFLOAD_DIT_TO_CPU: 'false', ACESTEP_LM_OFFLOAD_TO_CPU: 'false' });
   return env;
 }
@@ -1200,6 +1208,7 @@ async function status() {
     oomAt: lastOom || null,
     ramKillAt: lastRamKill || null,
     memory: memoryInfo(),
+    vaeOnCpu: memoryEnv().ACESTEP_VAE_ON_CPU === '1',
     memLevel: { level: state.memLevel || 0, name: MEM_LEVELS[state.memLevel || 0].name, note: MEM_LEVELS[state.memLevel || 0].note, mode: state.env.MIRAI_MEMORY || 'auto' },
     lastUnexpectedExit,
     training: (() => { const a = activeTraining(); return a ? { id: a.id, name: a.name, status: a.status, stage: a.stage, progress: a.progress } : null; })(),
@@ -1210,6 +1219,7 @@ async function status() {
       uiPort: state.uiPort,
       image: state.image,
       backend: state.backend,
+      installedBackend: state.installedBackend,
       rocm: state.rocm,
       env: { ...state.env, ACESTEP_API_KEY: state.env.ACESTEP_API_KEY ? '••••••' : '' },
       hasApiKey: Boolean(state.env.ACESTEP_API_KEY),
@@ -1276,13 +1286,24 @@ const routes = {
       if (body.rocm.torchIndex !== undefined) state.rocm.torchIndex = String(body.rocm.torchIndex).trim();
     }
     saveState();
-    if (body.env) { state.memLevel = 0; saveState(); } // new models or memory mode: try the GPU again
+    if (body.env) { state.memLevel = 0; if (body.env.MIRAI_VAE && body.env.MIRAI_VAE !== 'auto') state.vaeCpuAuto = false; saveState(); } // new models or memory mode: try the GPU again
     await writeAceEnv();
     log('manager', 'Settings saved');
     return { ok: true, restartNeeded: Boolean(procs.api.child) };
   },
   'POST /api/start': async () => { await cleanStart(procs.api); return procView(procs.api); },
-  'POST /gpu/reset-level': async () => { state.memLevel = 0; saveState(); log('manager', 'Memory mode reset: the model will try the GPU first again'); return { ok: true }; },
+  'POST /report/silent-audio': async () => {
+    // Mirai Music found that every take of a song was silent.
+    if ((state.env.MIRAI_VAE || 'auto') !== 'auto' || state.vaeCpuAuto) {
+      log('manager', '⚠ Mirai Music reported a silent song (audio decode is already on the CPU or set by hand). Try AMD precision float32, or another model.');
+      return { switched: false };
+    }
+    state.vaeCpuAuto = true; saveState();
+    log('manager', '⚠ Mirai Music reported a silent song: the GPU produced invalid values while decoding audio. Switching audio decoding to the CPU (slower, but reliable) and restarting the model.');
+    setTimeout(async () => { try { await stop(procs.api); procs.api.restarts = 0; await cleanStart(procs.api); } catch (e) { log('manager', `Restart failed: ${e.message}`); } }, 500);
+    return { switched: true };
+  },
+  'POST /gpu/reset-level': async () => { state.memLevel = 0; state.vaeCpuAuto = false; saveState(); log('manager', 'Memory mode reset: the model will try the GPU first again'); return { ok: true }; },
   'POST /gpu/free': async () => {
     // Free everything: our own model + cover-art processes and any leftovers.
     await Promise.all([stop(procs.api), stop(procs.img), stop(procs.ui)]);

@@ -84,6 +84,10 @@ Mirai Music's **Cover Studio** asks the engine for artwork. The engine runs a sm
 - **Save memory:** always step 2.
 - **Keep everything on the GPU:** fastest, for 20 GB+ cards. Never steps down.
 
+**Silent songs on AMD:** ACE-Step can produce invalid values (NaN) while turning the music into sound on some AMD setups, so the song saves but is silent. **Decode audio on → Auto** handles it: when Mirai Music reports a silent song, the engine moves audio decoding to the CPU and Mirai Music regenerates it. Decoding on the CPU adds a little time per song. You can also set it to CPU by hand.
+
+**AMD precision:** ACE-Step runs the audio model in **float32** on AMD by default. That's safe, but it uses twice the memory, so even turbo needs about 9–10 GB. **float16** halves that. If songs come out silent or fail with NaN errors in float16, go back to float32.
+
 **Leftover processes:** if the engine was killed (RAM, crash), an old model process can survive and keep the GPU full, so even the smallest model then runs out. The engine now stops such leftovers before every start. **🧹 Free GPU memory** does it on demand, and the log names anything else using the GPU.
 
 For a **12 GB card**: `acestep-v15-turbo` (or `sft`), LM `0.6B`, no second audio model. XL needs 16 GB+ in practice. The cover-art model shares the GPU too.

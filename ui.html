@@ -234,6 +234,19 @@
               <option value="off">Keep everything on the GPU · 20 GB+</option>
             </select>
           </label>
+          <label class="f"><span>Decode audio on</span>
+            <select name="MIRAI_VAE">
+              <option value="auto">Auto · GPU, switches to CPU if songs come out silent</option>
+              <option value="gpu">GPU · fastest</option>
+              <option value="cpu">CPU · slower, fixes silent songs on AMD</option>
+            </select>
+          </label>
+          <label class="f amd-only"><span>AMD precision</span>
+            <select name="MIRAI_ROCM_DTYPE">
+              <option value="float32">float32 · safest, uses 2× memory</option>
+              <option value="float16">float16 · half the memory (try if it runs out)</option>
+            </select>
+          </label>
           <label class="f"><span>API port</span><input name="ACESTEP_API_PORT" type="number" min="1" max="65535" /></label>
           <label class="f"><span>Listen on</span>
             <select name="ACESTEP_API_HOST">
@@ -494,9 +507,10 @@
 
     // Auto memory level (stepped down after GPU out-of-memory)
     const lv = st.memLevel || {};
-    show($('levelBox'), lv.mode === 'auto' && lv.level > 0);
-    if (lv.mode === 'auto' && lv.level > 0) $('levelBox').innerHTML = '🧠 Running in <b>' + esc(lv.name) + '</b> mode: ' + esc(lv.note) +
-      '. The GPU ran out of memory, so the engine moved work to system RAM/CPU to keep going. <button class="link" id="resetLevelBtn">Try GPU-only again</button>';
+    const stepped = lv.mode === 'auto' && lv.level > 0, vaeAuto = st.vaeOnCpu && (st.config.env.MIRAI_VAE || 'auto') === 'auto';
+    show($('levelBox'), stepped || vaeAuto);
+    if (stepped || vaeAuto) $('levelBox').innerHTML = (stepped ? '🧠 Running in <b>' + esc(lv.name) + '</b> mode: ' + esc(lv.note) + '. The GPU ran out of memory, so the engine moved work to system RAM/CPU to keep going. ' : '') +
+      (vaeAuto ? '🔈 Audio is decoded on the <b>CPU</b> because a song came out silent on the GPU. ' : '') + '<button class="link" id="resetLevelBtn">Try GPU-only again</button>';
     const rl = $('resetLevelBtn'); if (rl) rl.onclick = () => action('/gpu/reset-level', 'Next start will try the GPU first');
 
     // System RAM: running out gets the engine killed and restarted (and signs you out on old versions)
@@ -729,13 +743,16 @@
     const g = st.gpu.gpus.filter((x) => !x.integrated)[0] || st.gpu.gpus[0];
     const vram = (g.memTotalMB || 0) / 1024; if (!vram) return;
     const mode = f.MIRAI_MEMORY.value;
-    const parts = [DIT_GB(f.ACESTEP_CONFIG_PATH.value), LM_GB[f.ACESTEP_LM_MODEL_PATH.value] || 0, DIT_GB(f.ACESTEP_CONFIG_PATH2.value)];
+    // On AMD, ACE-Step runs the audio model in float32 unless told otherwise: twice the memory.
+    const amd = st.config.installedBackend === 'amd' || (st.gpu && st.gpu.vendor === 'amd');
+    const k = amd && f.MIRAI_ROCM_DTYPE && f.MIRAI_ROCM_DTYPE.value !== 'float16' ? 1.9 : 1;
+    const parts = [DIT_GB(f.ACESTEP_CONFIG_PATH.value) * k, LM_GB[f.ACESTEP_LM_MODEL_PATH.value] || 0, DIT_GB(f.ACESTEP_CONFIG_PATH2.value) * k];
     // With offloading, only the biggest piece has to sit on the GPU at once.
     const need = mode === 'save' ? Math.max(...parts) + 1.5 : mode === 'auto' && vram < 20 ? Math.max(parts[0] + parts[2], parts[1]) + parts[0] * 0.3 + 1 : parts.reduce((a, b) => a + b, 0) + 1.5;
     const tight = need > vram * 0.92;
     show($('fitNote'), tight);
     if (tight) $('fitNote').innerHTML = '⚠ These models need about <b>' + need.toFixed(1) + ' GB</b>, but your GPU has <b>' + vram.toFixed(1) + ' GB</b>, so it will probably run out of memory. ' +
-      (vram <= 13 ? 'For a ' + Math.round(vram) + ' GB card: <b>acestep-v15-turbo</b> or <b>sft</b>, LM <b>0.6B</b> or <b>1.7B</b>, no second model, GPU memory <b>Save memory</b>.' : 'Pick a smaller LM, drop the second model, or use Save memory.');
+      (vram <= 13 ? 'For a ' + Math.round(vram) + ' GB card: <b>acestep-v15-turbo</b>, LM <b>0.6B</b>, no second model, GPU memory <b>Auto</b>' + (k > 1 ? ', and AMD precision <b>float16</b> to halve the audio model\'s memory' : '') + '.' : 'Pick a smaller LM, drop the second model, or use Save memory.');
   }
   document.addEventListener('change', (e) => { if (e.target.form && e.target.form.id === 'cfgForm') checkFit(); });
   setInterval(checkFit, 3000);
