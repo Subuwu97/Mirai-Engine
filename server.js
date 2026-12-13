@@ -10,7 +10,7 @@ import { spawn, execFile } from 'node:child_process';
 import { randomBytes, timingSafeEqual, scryptSync, createHash } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 
-const VERSION = '0.7.10';
+const VERSION = '0.7.11';
 const IS_WIN = process.platform === 'win32';
 // Hosting platforms (Hexaris, Docker panels…) hand the app its port in PORT — that has to win.
 const PORT = Number(process.env.PORT || process.env.ENGINE_PORT || 8010);
@@ -34,6 +34,7 @@ const DEFAULT_ENV = {
   MIRAI_MEMORY: 'auto', // auto | save | off (translated to ACE-Step offload flags)
   MIRAI_VAE: 'auto',     // where audio is decoded: auto (GPU, CPU after a silent result) | gpu | cpu
   MIRAI_ROCM_DTYPE: 'float32', // AMD only: float32 (safest) | float16 (half the memory)
+  MIRAI_TRAIN_DTYPE: 'bfloat16', // AMD only: precision while training a style (float16 overflows → NaN)
   MIRAI_ATTN: 'auto',    // attention kernels: auto (fast, safe after a bad song / failed GPU test) | fast | safe
 };
 const EDITABLE_ENV = [...Object.keys(DEFAULT_ENV), 'ACESTEP_CONFIG_PATH2', 'ACESTEP_CONFIG_PATH3'];
@@ -509,7 +510,8 @@ function memoryEnv() {
   const env = { PYTORCH_CUDA_ALLOC_CONF: 'expandable_segments:True', PYTORCH_HIP_ALLOC_CONF: 'expandable_segments:True' };
   if (trainingMode) {
     Object.assign(env, { ACESTEP_OFFLOAD_TO_CPU: 'false', ACESTEP_OFFLOAD_DIT_TO_CPU: 'false', ACESTEP_LM_OFFLOAD_TO_CPU: 'false', ACESTEP_INIT_LLM: 'false' });
-    if (state.installedBackend === 'amd') { env.ACESTEP_ROCM_DTYPE = state.env.MIRAI_ROCM_DTYPE === 'float16' ? 'float16' : 'float32'; env.ACESTEP_USE_FLASH_ATTENTION = 'false'; }
+    // Training in float16 overflows (loss becomes NaN); bfloat16 has float32's range at float16's size.
+    if (state.installedBackend === 'amd') { env.ACESTEP_ROCM_DTYPE = ['float32', 'bfloat16', 'float16'].includes(state.env.MIRAI_TRAIN_DTYPE) ? state.env.MIRAI_TRAIN_DTYPE : 'bfloat16'; env.ACESTEP_USE_FLASH_ATTENTION = 'false'; }
     if ((state.env.MIRAI_ATTN || 'auto') === 'safe' || ((state.env.MIRAI_ATTN || 'auto') === 'auto' && state.attnSafeAuto)) env.MIRAI_ATTN = 'safe';
     return env;
   }
@@ -1235,10 +1237,23 @@ async function runTraining(j) {
     });
     let seenTraining = false;
     const trainStartAt = Date.now();
+    let statusFails = 0;
     for (;;) {
       await sleep(3000);
       if (j.stopRequested && !j.stopSent) { j.stopSent = true; aceApi('POST', '/v1/training/stop').catch(() => {}); }
-      const st = await aceApi('GET', '/v1/training/status');
+      let st;
+      try {
+        st = await aceApi('GET', '/v1/training/status');
+        statusFails = 0;
+      } catch (err) {
+        // ACE-Step's status page only fails (HTTP 500) when the loss became NaN/Infinity: it can't put that into JSON.
+        if (/HTTP 500/.test(err.message) && ++statusFails >= 2) {
+          aceApi('POST', '/v1/training/stop').catch(() => {});
+          throw new Error(`Training broke: the loss became NaN (numbers overflowed). This happens when training in float16. Training precision is ${state.installedBackend === 'amd' ? (state.env.MIRAI_TRAIN_DTYPE || 'bfloat16') : 'the model default'} now. Click Retry${state.installedBackend === 'amd' && state.env.MIRAI_TRAIN_DTYPE === 'float16' ? ' after setting Training precision to bfloat16' : ''}.`);
+        }
+        if (/HTTP 500/.test(err.message)) continue;
+        throw err;
+      }
       if (st.is_training) seenTraining = true;
       const hist = (st.loss_history || []);
       const lossHistory = hist.length > 200 ? hist.filter((_, i) => i % Math.ceil(hist.length / 200) === 0) : hist;

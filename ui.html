@@ -245,6 +245,13 @@
               <option value="cpu">CPU · slower, fixes silent songs on AMD</option>
             </select>
           </label>
+          <label class="f amd-only"><span>Training precision (styles)</span>
+            <select name="MIRAI_TRAIN_DTYPE">
+              <option value="bfloat16">bfloat16 · stable, half the memory (recommended)</option>
+              <option value="float32">float32 · most exact, 2× memory</option>
+              <option value="float16">float16 · can overflow (loss turns NaN)</option>
+            </select>
+          </label>
           <label class="f"><span>Attention kernels</span>
             <select name="MIRAI_ATTN">
               <option value="auto">Auto · fast, switches to safe if songs come out as static</option>
