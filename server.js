@@ -10,7 +10,7 @@ import { spawn, execFile } from 'node:child_process';
 import { randomBytes, timingSafeEqual, scryptSync, createHash } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 
-const VERSION = '0.7.4';
+const VERSION = '0.7.5';
 const IS_WIN = process.platform === 'win32';
 // Hosting platforms (Hexaris, Docker panels…) hand the app its port in PORT — that has to win.
 const PORT = Number(process.env.PORT || process.env.ENGINE_PORT || 8010);
@@ -1126,6 +1126,10 @@ async function runTraining(j) {
       if (st.status === 'completed') break;
       if (st.status === 'failed') throw new Error(st.error || st.progress || 'Preprocessing failed');
     }
+    // Preprocessing "completes" even if it couldn't read a single song, so check that it produced something.
+    const tensors = (() => { try { return fs.readdirSync(path.join(dir, 'tensors')).filter((n) => /\.(pt|safetensors|npz)$/i.test(n)).length; } catch { return 0; } })();
+    log('manager', `Style “${j.name}”: ${tensors} of ${j.files.length} song(s) ready for training`);
+    if (!tensors) throw new Error('ACE-Step couldn\'t read any of the songs while preparing them (see the model log above). Update Mirai Engine to 0.7.5+ (it fixes audio loading on AMD), then Retry.');
 
     const s = j.settings;
     set({ status: 'training', stage: 'Training', progress: 0.15, lossHistory: [] });
@@ -1138,6 +1142,7 @@ async function runTraining(j) {
       gradient_checkpointing: true,
     });
     let seenTraining = false;
+    const trainStartAt = Date.now();
     for (;;) {
       await sleep(3000);
       if (j.stopRequested && !j.stopSent) { j.stopSent = true; aceApi('POST', '/v1/training/stop').catch(() => {}); }
@@ -1151,11 +1156,15 @@ async function runTraining(j) {
         stage: st.status || 'Training', progress: 0.15 + 0.85 * Math.min(1, epoch / s.epochs),
         lossHistory: lossHistory.map((h) => (Array.isArray(h) ? h[1] : typeof h === 'object' ? h.loss : h)).filter((x) => typeof x === 'number'),
       });
+      // ACE-Step reports some failures only as a status text starting with ❌ (with no error field)
+      const failText = typeof st.status === 'string' && /^\s*(?:❌|Error|Failed)/i.test(st.status) ? st.status.replace(/^\s*❌\s*/, '') : null;
+      if (!st.is_training && failText) throw new Error(failText);
       if (seenTraining && !st.is_training) {
         if (st.error) throw new Error(st.error);
         break;
       }
       if (!seenTraining && st.error) throw new Error(st.error);
+      if (!seenTraining && Date.now() - trainStartAt > 120_000) throw new Error(`Training never started: ${st.status || 'no status from ACE-Step'}`);
     }
     if (j.stopRequested) throw Object.assign(new Error('Stopped'), { stopped: true });
 

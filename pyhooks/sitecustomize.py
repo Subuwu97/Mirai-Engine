@@ -73,3 +73,50 @@ if os.environ.get("MIRAI_SAFE_AUDIO_SAVE") == "1":
     except Exception as exc:  # torchaudio not installed in this environment: nothing to patch
         if os.environ.get("MIRAI_HOOK_DEBUG"):
             print(f"[mirai] audio save patch skipped: {exc}", flush=True)
+
+
+# Same problem for torchaudio.load (needed for training data, reference audio, covers, repaint…):
+# fall back to soundfile, and to ffmpeg for formats soundfile can't read (m4a, opus, aac…).
+if os.environ.get("MIRAI_SAFE_AUDIO_SAVE") == "1":
+    try:
+        import torchaudio
+
+        _orig_load = torchaudio.load
+        _load_warned = []
+
+        def _mirai_load(uri, frame_offset=0, num_frames=-1, normalize=True, channels_first=True, *args, **kwargs):
+            try:
+                return _orig_load(uri, frame_offset, num_frames, normalize, channels_first, *args, **kwargs)
+            except Exception as exc:
+                import soundfile as sf
+                import torch
+
+                if not _load_warned:
+                    _load_warned.append(1)
+                    print(f"[mirai] torchaudio.load failed ({str(exc).splitlines()[0][:120]}); loading with soundfile instead", flush=True)
+                path = str(uri)
+                stop = None if num_frames is None or num_frames < 0 else frame_offset + num_frames
+                try:
+                    data, sr = sf.read(path, start=frame_offset, stop=stop, dtype="float32", always_2d=True)
+                except Exception:
+                    # Formats libsndfile can't read: decode with ffmpeg to a temporary WAV first
+                    import subprocess
+                    import tempfile
+
+                    with tempfile.NamedTemporaryFile(suffix=".wav", delete=False) as tmp:
+                        tmp_path = tmp.name
+                    try:
+                        subprocess.run(["ffmpeg", "-y", "-hide_banner", "-loglevel", "error", "-i", path, "-f", "wav", tmp_path], check=True, timeout=600)
+                        data, sr = sf.read(tmp_path, start=frame_offset, stop=stop, dtype="float32", always_2d=True)
+                    finally:
+                        try:
+                            os.remove(tmp_path)
+                        except OSError:
+                            pass
+                t = torch.from_numpy(data)  # [frames, channels]
+                return (t.transpose(0, 1).contiguous() if channels_first else t), int(sr)
+
+        torchaudio.load = _mirai_load
+    except Exception as exc:
+        if os.environ.get("MIRAI_HOOK_DEBUG"):
+            print(f"[mirai] audio load patch skipped: {exc}", flush=True)
