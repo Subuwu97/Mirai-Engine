@@ -690,7 +690,7 @@ let oomStepAt = 0;
 /** GPU ran out: in Auto mode, move more of the model to RAM/CPU and restart it. */
 function onGpuOom() {
   if (activeTraining()) { // restarting would kill the training; the training job reports the error itself
-    if (Date.now() - oomStepAt > 20_000) { oomStepAt = Date.now(); log('manager', '⚠ The GPU ran out of memory during style training. Training needs more memory than making songs: try fewer songs, Detail Light/Medium, AMD precision float16, or a GPU with more memory.'); }
+    if (Date.now() - oomStepAt > 20_000) { oomStepAt = Date.now(); log('manager', '⚠ The GPU ran out of memory during style training. Training needs more memory than making songs: in Mirai Music tick “Cut into one-minute pieces”, use Detail Medium, or try AMD precision float16 or a GPU with more memory.'); }
     return;
   }
   if (Date.now() - oomStepAt < 20_000) return; // one step per incident (the traceback is many lines)
@@ -1021,7 +1021,8 @@ async function runVideoQueue() {
       if (shouldPauseMusic(mb, state.video.pauseMusic) && procs.api.child && !musicPausedForVideo) {
         videoWaiting = 'waiting for the song being made to finish';
         const t0 = Date.now();
-        while (!(await aceIdle()) && Date.now() - t0 < 60 * 60_000) await sleep(3000);
+        while (!activeTraining() && !(await aceIdle()) && Date.now() - t0 < 60 * 60_000) await sleep(3000);
+        if (activeTraining()) continue; // a style started training meanwhile: it goes first
         log('manager', 'Pausing the music model while video clips are made (this GPU can\'t hold both). It comes back when the clips are done.');
         musicPausedForVideo = true;
         await stop(procs.api);
@@ -1563,7 +1564,7 @@ function oomHint(text) {
       return ` ${(others / 1024).toFixed(1)} GB of the GPU is used by another program, not the model${users.length ? `: ${users.join(', ')}` : ' (one this engine can\'t see: check with rocm-smi --showpids or the command in the README)'}. Close it or click 🧹 Free GPU memory, then Start and Retry.`;
     }
   }
-  return ' The GPU ran out of memory while encoding the songs. Set AMD precision to float16 and use shorter songs (under 3 minutes), then Retry.';
+  return ' The GPU ran out of memory while encoding the songs. In Mirai Music, tick “Cut into one-minute pieces” (or set AMD precision to float16), then Retry.';
 }
 
 /** Pull the real reason out of the model's log after preprocessing produced nothing. */
@@ -1629,10 +1630,24 @@ async function runTraining(j) {
   const dir = jobDir(j);
   const set = (patch) => { Object.assign(j, patch); saveTrain(); };
   try {
+    // Video clips: training goes first. Let the clip being made finish (the rest wait for training),
+    // and bring the music model back if the clips had paused it.
+    if (videoQueue.some((x) => x.status === 'running') || musicPausedForVideo) {
+      set({ stage: 'Waiting for the video clip being made to finish' });
+      log('manager', `Style “${j.name}”: waiting for the current video clip, then training (other clips wait)`);
+      while (videoQueue.some((x) => x.status === 'running')) await sleep(3000);
+      if (musicPausedForVideo) {
+        musicPausedForVideo = false;
+        clearTimeout(musicResumeTimer);
+        if (procs.vid.child) await stop(procs.vid);
+        if (!procs.api.child) { procs.api.restarts = 0; await cleanStart(procs.api); }
+        await waitForApi(15 * 60_000);
+      }
+    }
     if (!procs.api.child || procs.api.status !== 'running') throw new Error('Start the music model (ACE-Step API) first. Training uses it');
     // Training needs the whole GPU: unload the cover-art model and stop leftover model processes from earlier runs.
     if (procs.img.child) { log('manager', `Style “${j.name}”: stopping the cover-art model to free GPU memory for training`); await stop(procs.img); }
-    if (procs.vid.child && !videoBusy) { log('manager', `Style “${j.name}”: stopping the video-clip model to free GPU memory for training`); await stop(procs.vid); }
+    if (procs.vid.child && !videoQueue.some((x) => x.status === 'running')) { log('manager', `Style “${j.name}”: stopping the video-clip model to free GPU memory for training`); await stop(procs.vid); }
     const left = leftoverModelProcs();
     if (left.length) {
       for (const t of left) { try { process.kill(t.pid, 'SIGKILL'); } catch { /* gone */ } }

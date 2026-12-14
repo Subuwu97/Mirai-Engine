@@ -228,7 +228,7 @@ Mirai Music's **My styles** tab trains a LoRA on your own songs here. Each job:
 3. keeps the adapter in `mirai_styles/<id>/lora/final` (or the newest checkpoint if stopped early) and deletes the encoded tensors to free disk.
 
 Notes:
-- For training, the engine restarts the model in **training mode**: everything on the GPU (ACE-Step's training prep mixes up CPU and GPU parts when models are offloaded to RAM) and no planner model. Afterwards it switches back to normal. On 8–12 GB AMD cards, set AMD precision to **float16** first.
+- For training, the engine restarts the model in **training mode**: everything on the GPU (ACE-Step's training prep mixes up CPU and GPU parts when models are offloaded to RAM) and no planner model. Afterwards it switches back to normal. On 8–12 GB AMD cards, set AMD precision to **float16** first. Clips (video) wait while a style trains; if a clip is being made, training starts right after it.
 - The **music model must be running** (training uses it), and song generation pauses while training. One job trains at a time; others queue.
 - Expect roughly 30 minutes to a few hours on a 12–24 GB GPU, depending on epochs and song count. 8–20 songs that sound alike work best.
 - On AMD, training runs through the same ROCm PyTorch. It works on RDNA2/3, but slower than NVIDIA.
