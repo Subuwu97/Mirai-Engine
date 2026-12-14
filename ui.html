@@ -217,6 +217,8 @@
           </label>
           <label class="f"><span>Planner / lyrics model (LM)</span>
             <select name="ACESTEP_LM_MODEL_PATH">
+              <option value="auto">Auto · sized to this GPU (recommended)</option>
+              <option value="none">None · no planner, frees its memory (no Simple mode, Thinking, ✍ or 🎲)</option>
               <option value="acestep-5Hz-lm-0.6B">0.6B · lightest</option>
               <option value="acestep-5Hz-lm-1.7B">1.7B · balanced</option>
               <option value="acestep-5Hz-lm-4B">4B · smartest, most VRAM</option>
@@ -229,6 +231,13 @@
               <option>acestep-v15-xl-turbo</option><option>acestep-v15-xl-sft</option><option>acestep-v15-xl-base</option>
             </select>
           </label>
+          <label class="f"><span>Second model in memory</span>
+            <select name="MIRAI_SECOND_MODEL">
+              <option value="swap">Swap · load it only when a song asks for it (saves 5–10 GB)</option>
+              <option value="keep">Keep both loaded · no wait when switching, needs a big GPU</option>
+            </select>
+          </label>
+          <div id="plannerNote" class="small muted"></div>
           <label class="f"><span>GPU memory</span>
             <select name="MIRAI_MEMORY">
               <option value="auto">Auto · uses system RAM if the GPU runs out (recommended)</option>
@@ -611,7 +620,11 @@
     // API
     setPill($('apiPill'), api.status, LABEL[api.status] || api.status);
     $('apiModel').textContent = env.ACESTEP_CONFIG_PATH || '—';
-    $('apiLine').textContent = 'LM ' + (env.ACESTEP_LM_MODEL_PATH || '—') + ' · port ' + api.port +
+    const pl = st.planner || {};
+    const plText = pl.off ? 'no planner' : pl.model ? pl.model.replace('acestep-5Hz-lm-', 'LM ') : 'LM picked by ACE-Step';
+    $('plannerNote').textContent = 'Planner now: ' + plText + (pl.setting === 'auto' && pl.why ? ' (' + pl.why + ')' : '') +
+      ((st.models && st.models.swap) ? ' · second model loads when a song asks for it' : '');
+    $('apiLine').textContent = plText + ' · port ' + api.port +
       (api.startedAt ? ' · up ' + ago(api.startedAt) : '') + (api.lastError ? ' · last exit: ' + api.lastError : '') + (api.restartPending ? ' · restarting soon…' : '') +
       (api.status === 'starting' ? ' · first start downloads the model weights, watch the log' : '');
     const apiUp = ['running', 'starting', 'stopping'].includes(api.status);
@@ -779,13 +792,17 @@
     // On AMD, ACE-Step runs the audio model in float32 unless told otherwise: twice the memory.
     const amd = st.config.installedBackend === 'amd' || (st.gpu && st.gpu.vendor === 'amd');
     const k = amd && f.MIRAI_ROCM_DTYPE && f.MIRAI_ROCM_DTYPE.value !== 'float16' ? 1.9 : 1;
-    const parts = [DIT_GB(f.ACESTEP_CONFIG_PATH.value) * k, LM_GB[f.ACESTEP_LM_MODEL_PATH.value] || 0, DIT_GB(f.ACESTEP_CONFIG_PATH2.value) * k];
+    const lmSel = f.ACESTEP_LM_MODEL_PATH.value;
+    // Auto: the engine picks the same way as on the server (see resolvePlanner).
+    const lmName = lmSel === 'none' ? '' : lmSel !== 'auto' ? lmSel : vram < 7 ? '' : (vram < 13 || (k > 1 && vram < 20)) ? 'acestep-5Hz-lm-0.6B' : 'acestep-5Hz-lm-1.7B';
+    const second = f.MIRAI_SECOND_MODEL && f.MIRAI_SECOND_MODEL.value === 'swap' ? '' : f.ACESTEP_CONFIG_PATH2.value;
+    const parts = [DIT_GB(f.ACESTEP_CONFIG_PATH.value) * k, LM_GB[lmName] || 0, DIT_GB(second) * k];
     // With offloading, only the biggest piece has to sit on the GPU at once.
     const need = mode === 'save' ? Math.max(...parts) + 1.5 : mode === 'auto' && vram < 20 ? Math.max(parts[0] + parts[2], parts[1]) + parts[0] * 0.3 + 1 : parts.reduce((a, b) => a + b, 0) + 1.5;
     const tight = need > vram * 0.92;
     show($('fitNote'), tight);
     if (tight) $('fitNote').innerHTML = '⚠ These models need about <b>' + need.toFixed(1) + ' GB</b>, but your GPU has <b>' + vram.toFixed(1) + ' GB</b>, so it will probably run out of memory. ' +
-      (vram <= 13 ? 'For a ' + Math.round(vram) + ' GB card: <b>acestep-v15-turbo</b>, LM <b>0.6B</b>, no second model, GPU memory <b>Auto</b>' + (k > 1 ? ', and AMD precision <b>float16</b> to halve the audio model\'s memory' : '') + '.' : 'Pick a smaller LM, drop the second model, or use Save memory.');
+      (vram <= 13 ? 'For a ' + Math.round(vram) + ' GB card: <b>acestep-v15-turbo</b>, planner <b>Auto</b> (or <b>None</b>), second model on <b>Swap</b>, GPU memory <b>Auto</b>' + (k > 1 ? ', and AMD precision <b>float16</b> to halve the audio model\'s memory' : '') + '.' : 'Pick a smaller LM, drop the second model, or use Save memory.');
   }
   document.addEventListener('change', (e) => { if (e.target.form && e.target.form.id === 'cfgForm') checkFit(); });
   setInterval(checkFit, 3000);
