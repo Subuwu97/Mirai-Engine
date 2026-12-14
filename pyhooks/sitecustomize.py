@@ -177,10 +177,29 @@ if os.environ.get("MIRAI_ACE_FIXES") == "1":
 
         mod.jsonable_encoder = jsonable_encoder
 
+    def _int8_weights(mod):
+        # MIRAI_INT8=on: load the audio model with INT8 weights (torchao), about half its GPU memory.
+        # ACE-Step's REST server never passes `quantization`, so default it here. Without a working
+        # torchao, ACE-Step turns quantization off by itself and loads the model as usual.
+        cls = getattr(mod, "InitServiceOrchestratorMixin", None)
+        if cls is None:
+            return
+        orig = cls.initialize_service
+
+        def initialize_service(self, *args, **kwargs):
+            if kwargs.get("quantization") is None:
+                kwargs["quantization"] = "int8_weight_only"
+            return orig(self, *args, **kwargs)
+
+        cls.initialize_service = initialize_service
+        print("[mirai] INT8 weights requested for the audio model (needs torchao; falls back to full weights)", flush=True)
+
     _POST_IMPORT = {
         "acestep.training.dataset_builder_modules.preprocess_context": _fix_context_latents,
         "fastapi.encoders": _fix_json,
     }
+    if os.environ.get("MIRAI_INT8") == "on":
+        _POST_IMPORT["acestep.core.generation.handler.init_service_orchestrator"] = _int8_weights
 
     class _MiraiPostImport(importlib.abc.MetaPathFinder):
         """Runs a fix right after a module loads, before anything imports names from it."""

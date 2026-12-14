@@ -44,7 +44,7 @@ More options (from PowerShell in this folder, or after the `.bat`):
 
 **Using the GPU PC from another machine** (firewall limited to your network and Tailscale, start at boot, pointing Mirai Music at it): see [docs/windows-remote-gpu.md](docs/windows-remote-gpu.md).
 
-**GPU support on Windows:** NVIDIA cards work as on Linux. AMD Radeon cards aren't supported on native Windows (PyTorch's ROCm builds for Windows are still previews), so use **WSL2** for them (below).
+**GPU support on Windows:** NVIDIA cards work as on Linux. For AMD Radeon RX 7000/9000 cards, **WSL2** (below) is the tested route. The engine can now also install AMD's ROCm PyTorch on native Windows 11 (Adrenalin 26.1.1+, Python 3.12, ROCm 7.2), but that route hasn't been tried on a real card yet: see Part C of [docs/windows-remote-gpu.md](docs/windows-remote-gpu.md).
 
 ## WSL2 (AMD Radeon on a Windows PC) 🐧
 
@@ -77,6 +77,7 @@ Use this for a Radeon RX 7000/9000 card, such as an RX 7900 XTX, on Windows. The
 |---|---|
 | Install / Update | installs uv if needed → `git clone` (or `git pull`) → `uv sync` → writes ACE-Step's `.env` |
 | Model settings | DiT model, planner (LM: **Auto** sizes it to the GPU, or **None**), optional second DiT (**Swap** loads it on demand, or **Keep both loaded**), port, listen address (0.0.0.0 by default), API key, written to `.env` and passed to the process |
+| ACE-Step API key | Made by the engine on first start (and on upgrade to 0.10 if none was set). Mirai Music fetches it with the engine token (`GET /ace-key`), so ACE-Step's port is locked without any copying. **🔑 New key** makes another one; restart the model to use it |
 | Run | `uv run acestep-api`, health-checked, auto-start on boot, auto-restart on crash with backoff |
 | Web UI | `uv run acestep` on port 7860 (Gradio) for LoRA training |
 | Cover art | on-demand image model (diffusers) for Mirai Music's Cover Studio, one request at a time, unloads when idle |
@@ -87,7 +88,7 @@ Use this for a Radeon RX 7000/9000 card, such as an RX 7900 XTX, on Windows. The
 The engine detects AMD cards (`rocm-smi`), or you can pick **GPU type → AMD Radeon (ROCm)** in the dashboard. ACE-Step's normal `uv run` installs CUDA PyTorch and would overwrite ROCm, so for AMD the engine instead:
 
 1. creates a Python 3.12 environment (`.venv` on Linux, `venv_rocm` on Windows),
-2. installs ROCm PyTorch (Linux: the newest build that installs, trying rocm7.1, then 7.0, 6.4 and 6.3, or the index you set; Windows: ACE-Step's `requirements-rocm.txt`),
+2. installs ROCm PyTorch (Linux: the newest build that installs, trying rocm7.1, then 7.0, 6.4 and 6.3, or the index you set; Windows: AMD's ROCm SDK and PyTorch wheels from repo.radeon.com, as named in ACE-Step's `requirements-rocm.txt`, then the rest of that file),
 3. installs ACE-Step's ROCm requirements (`requirements-rocm-linux.txt`), then ACE-Step itself with `--no-deps`. ACE-Step's `pyproject.toml` pins a CUDA PyTorch build on Linux, so the engine never lets uv resolve it,
 4. checks that PyTorch can see the GPU,
 5. runs `python acestep/api_server.py` with `ACESTEP_LM_BACKEND=pt` and `MIOPEN_FIND_MODE=FAST`.
@@ -136,7 +137,9 @@ Mirai Music's **Cover Studio** asks the engine for artwork. The engine runs a sm
 
 **Static instead of music:** on some ROCm setups, PyTorch's fast fused attention kernels return garbage instead of failing, so songs come out as noise. **🩺 Test GPU** runs matrix multiply, attention (each kernel), convolutions and normalisation on the GPU, compares them with the CPU, and turns on the fix it finds. **Attention kernels → Auto** does this by itself when Mirai Music reports a static song: it switches to **safe attention** (fused kernels off via `pyhooks/sitecustomize.py`, plus no flash-attn), restarts the model, and Mirai Music regenerates. If even basic math fails the test, the ROCm PyTorch build doesn't fit the GPU or driver. In that case, Reinstall for AMD with another ROCm index (e.g. `rocm6.3`).
 
-**AMD precision:** ACE-Step runs the audio model in **float32** on AMD by default. That's safe, but it uses twice the memory, so even turbo needs about 9–10 GB. **float16** halves that. If songs come out silent or fail with NaN errors in float16, go back to float32.
+**AMD precision:** ACE-Step runs the audio model in **float32** on AMD by default. That's safe, but it uses twice the memory, so even turbo needs about 9–10 GB. **float16** halves that. **bfloat16** (opt-in, untested) also halves it and keeps float32's range, so it's less likely to overflow into silence; RX 7000 cards and newer support it. If songs come out silent or fail with NaN errors in float16 or bfloat16, go back to float32; the automatic fix for silent songs does that by itself.
+
+**Audio model weights → INT8** (opt-in, untested on AMD): loads the audio model's weights as 8-bit integers with torchao, about half its GPU memory, with a small loss in quality. It needs torchao, which AMD's native Windows build can't run; where it's missing, ACE-Step logs a warning and loads full weights. Style training always uses full weights.
 
 **Who is using the GPU?** If an out-of-memory error says most of the GPU is used "by another program", list everything holding the AMD GPU:
 
@@ -230,7 +233,12 @@ Notes:
 | `ACE_DIR` | `$ENGINE_DATA/ACE-Step-1.5` | where ACE-Step is cloned |
 | `ACE_REPO` | official GitHub repo | |
 | `UV_PATH`, `GIT_PATH` | auto-detected | |
+| `ENGINE_TEST_MODE` | – | set by the automated tests: the engine leaves other model processes on the machine alone at start |
 | `ENGINE_SIMULATE_GPU_MB` | – | testing only: pretend there is one GPU with this much memory (MB), to check the Auto planner and small-card behaviour without the card |
+
+## Tests
+
+`npm test` runs the automated tests: the ACE-Step API key (new installs, upgrades, a key set by hand, a new key) and the list of AMD wheels for native Windows. They start a throwaway engine on a free port with its own data folder, so they don't touch your install or the GPU.
 
 ## Security
 

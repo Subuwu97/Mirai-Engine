@@ -272,6 +272,13 @@
             <select name="MIRAI_ROCM_DTYPE">
               <option value="float32">float32 · safest, uses 2× memory</option>
               <option value="float16">float16 · half the memory (try if it runs out)</option>
+              <option value="bfloat16">bfloat16 · half the memory, fewer glitches than float16 (RX 7000 series, experimental)</option>
+            </select>
+          </label>
+          <label class="f"><span>Audio model weights</span>
+            <select name="MIRAI_INT8">
+              <option value="off">Full · best quality (default)</option>
+              <option value="on">INT8 · about half the audio model's GPU memory (experimental, needs torchao)</option>
             </select>
           </label>
           <label class="f"><span>API port</span><input name="ACESTEP_API_PORT" type="number" min="1" max="65535" /></label>
@@ -281,13 +288,14 @@
               <option value="127.0.0.1">This machine only</option>
             </select>
           </label>
-          <label class="f"><span>API key (optional)</span><input name="ACESTEP_API_KEY" type="password" placeholder="none" autocomplete="new-password" /></label>
+          <label class="f"><span>API key <span class="muted small">(Mirai Music gets it when it connects)</span></span><input name="ACESTEP_API_KEY" type="password" placeholder="none: anyone on your network can use the model" autocomplete="new-password" /></label>
         </div>
         <label class="check"><input type="checkbox" name="autoStart" /> Start the model automatically when the engine starts</label>
         <label class="check"><input type="checkbox" name="autoRestart" /> Restart it automatically if it crashes</label>
         <div id="fitNote" class="note warn hidden"></div>
         <div class="row" style="justify-content:flex-end">
           <span id="cfgRestartNote" class="small muted hidden">Restart the model to apply.</span>
+          <button type="button" class="btn" id="newKeyBtn" title="Make a new ACE-Step API key. Mirai Music picks it up by itself after the model restarts">🔑 New key</button>
           <button type="button" class="btn hidden" id="cfgRestartBtn">↻ Restart now</button>
           <button class="btn primary" id="cfgSave" disabled>Save settings</button>
         </div>
@@ -713,6 +721,7 @@
       refresh();
     } catch (err) { toast('⚠ ' + err.message); $('cfgSave').disabled = false; }
   };
+  $('newKeyBtn').onclick = (e) => { if (confirm('Make a new API key for ACE-Step? Restart the model to use it. Mirai Music fetches the new key by itself.')) action('/ace-key/new', 'New key saved. Restart the model to use it.', e.currentTarget); };
   $('selftestBtn').onclick = (e) => action('/gpu/selftest', 'Testing the GPU. Results appear here and in the log.', e.currentTarget);
   $('freeGpuBtn').onclick = () => { if (confirm('Stop the music model and cover-art model and clear leftover processes from the GPU?')) action('/gpu/free', 'Freeing GPU memory…'); };
   $('cfgRestartBtn').onclick = () => { show($('cfgRestartNote'), false); show($('cfgRestartBtn'), false); action('/api/restart', 'Restarting with new settings…'); };
@@ -791,10 +800,11 @@
     const mode = f.MIRAI_MEMORY.value;
     // On AMD, ACE-Step runs the audio model in float32 unless told otherwise: twice the memory.
     const amd = st.config.installedBackend === 'amd' || (st.gpu && st.gpu.vendor === 'amd');
-    const k = amd && f.MIRAI_ROCM_DTYPE && f.MIRAI_ROCM_DTYPE.value !== 'float16' ? 1.9 : 1;
+    const fp32 = Boolean(amd && f.MIRAI_ROCM_DTYPE && f.MIRAI_ROCM_DTYPE.value === 'float32');
+    const k = (fp32 ? 1.9 : 1) * (f.MIRAI_INT8 && f.MIRAI_INT8.value === 'on' ? 0.55 : 1);
     const lmSel = f.ACESTEP_LM_MODEL_PATH.value;
     // Auto: the engine picks the same way as on the server (see resolvePlanner).
-    const lmName = lmSel === 'none' ? '' : lmSel !== 'auto' ? lmSel : vram < 7 ? '' : (vram < 13 || (k > 1 && vram < 20)) ? 'acestep-5Hz-lm-0.6B' : 'acestep-5Hz-lm-1.7B';
+    const lmName = lmSel === 'none' ? '' : lmSel !== 'auto' ? lmSel : vram < 7 ? '' : (vram < 13 || (fp32 && vram < 20)) ? 'acestep-5Hz-lm-0.6B' : 'acestep-5Hz-lm-1.7B';
     const second = f.MIRAI_SECOND_MODEL && f.MIRAI_SECOND_MODEL.value === 'swap' ? '' : f.ACESTEP_CONFIG_PATH2.value;
     const parts = [DIT_GB(f.ACESTEP_CONFIG_PATH.value) * k, LM_GB[lmName] || 0, DIT_GB(second) * k];
     // With offloading, only the biggest piece has to sit on the GPU at once.
@@ -802,7 +812,7 @@
     const tight = need > vram * 0.92;
     show($('fitNote'), tight);
     if (tight) $('fitNote').innerHTML = '⚠ These models need about <b>' + need.toFixed(1) + ' GB</b>, but your GPU has <b>' + vram.toFixed(1) + ' GB</b>, so it will probably run out of memory. ' +
-      (vram <= 13 ? 'For a ' + Math.round(vram) + ' GB card: <b>acestep-v15-turbo</b>, planner <b>Auto</b> (or <b>None</b>), second model on <b>Swap</b>, GPU memory <b>Auto</b>' + (k > 1 ? ', and AMD precision <b>float16</b> to halve the audio model\'s memory' : '') + '.' : 'Pick a smaller LM, drop the second model, or use Save memory.');
+      (vram <= 13 ? 'For a ' + Math.round(vram) + ' GB card: <b>acestep-v15-turbo</b>, planner <b>Auto</b> (or <b>None</b>), second model on <b>Swap</b>, GPU memory <b>Auto</b>' + (fp32 ? ', and AMD precision <b>float16</b> to halve the audio model\'s memory' : '') + '.' : 'Pick a smaller LM, drop the second model, or use Save memory.');
   }
   document.addEventListener('change', (e) => { if (e.target.form && e.target.form.id === 'cfgForm') checkFit(); });
   setInterval(checkFit, 3000);
