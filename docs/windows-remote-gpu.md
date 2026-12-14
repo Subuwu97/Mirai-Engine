@@ -15,13 +15,13 @@ Only two ports need to be reachable from the other machine: **8010** and **8001*
 | GPU | Route | Why |
 |---|---|---|
 | **NVIDIA** (RTX 20/30/40/50) | **Native Windows** (Part A) | CUDA works on Windows the same as on Linux, and the engine supports it fully. |
-| **AMD Radeon RX 7900 XTX** (and other RX 7000/9000) | **WSL2** (Part B), or Linux if you can dual-boot | See below. |
+| **AMD Radeon RX 7900 XTX** (and other RX 7000/9000) | **WSL2** (Part B), or **native Windows** (Part C, new and not yet tested on a real card) | See below. |
 
 **AMD on Windows, as of December 2026.** AMD now lists the RX 7900 XTX as supported by ROCm 7.2.1 both on native Windows 11 (PyTorch 2.9, Python 3.12 only) and on WSL2 (PyTorch 2.9.1, Ubuntu 22.04/24.04, Adrenalin 26.1.1 or newer). Even so, **WSL2 is the better path today**:
 
 - The engine's WSL2 route is the tested one: it installs ROCm PyTorch, swaps in the system ROCm runtime as AMD's WSL guide requires, and has the GPU test, safe-attention fallback and memory steps that keep songs coming out right.
-- The engine's **native Windows AMD install is not finished** (see "What the engine doesn't do on Windows yet"). It would give you a Python environment without ROCm PyTorch.
-- On native Windows, AMD's PyTorch build has no `torch.distributed`, and the full ROCm stack isn't supported on Windows yet, so some libraries are left out.
+- The engine's **native Windows AMD install is new** (Part C). It installs AMD's ROCm SDK and PyTorch wheels the way ACE-Step's own guide does, but nobody has run it on a real Radeon yet.
+- On native Windows, AMD's PyTorch build has no `torch.distributed`, and the full ROCm stack isn't supported on Windows yet, so some libraries are left out: INT8 weights (torchao) don't work there, and the dashboard can't read the card's memory to size the planner.
 
 **Plain Linux** (a dual-boot Ubuntu 24.04) is the fastest and least fiddly for a 7900 XTX, if you're willing to give the GPU PC a Linux partition. Then follow the main README instead of this guide.
 
@@ -82,7 +82,7 @@ Start it once in a window:
 The dashboard opens at `http://localhost:8010`. Sign in (or create the account), then:
 
 1. Click **Install** (first time takes a while: ACE-Step plus several GB of models).
-2. In **Model settings**, set an **API key** for ACE-Step (any long random string; keep it for step A5). ACE-Step itself has no login, so this key is what stops other devices from using it.
+2. **Model settings → API key** is already filled in: the engine (0.10 and newer) makes a random key for ACE-Step, because ACE-Step itself has no login. Mirai Music picks it up when it connects to the engine (A5), so there's nothing to copy.
 3. Click **Start** and wait for the model to show as running.
 
 To make a random key in PowerShell:
@@ -142,7 +142,7 @@ curl http://192.168.1.50:8001/health        # ACE-Step (answers once the model i
 Then in **Mirai Music → Settings**:
 
 1. **Engine (GPU)**: Engine URL `http://192.168.1.50:8010`, sign in with the engine login, keep **Use this machine for ACE-Step** ticked. Mirai Music sets the ACE-Step address to `http://192.168.1.50:8001` by itself.
-2. **Connection**: paste the same **API key** you set in the engine's Model settings, then **Test**.
+2. **Connection**: leave the **API key** empty. Mirai Music gets it from the engine when you connect in **Engine (GPU)**. Only paste one if you run ACE-Step without the engine.
 
 Or, for a server-side setup on Hexaris, set these in Mirai Music's `server/.env` and restart it:
 
@@ -210,7 +210,7 @@ Keep it in the Linux home folder (`~/…`), never under `/mnt/c`, where installs
 Open `http://localhost:8010` in Windows, create the login, then:
 
 1. **GPU type** should say AMD Radeon (ROCm) and WSL. Click **Install**.
-2. **Model settings**: set an **API key** (as in A2). The 7900 XTX needs no GFX override in WSL. With 24 GB, **Keep everything on the GPU** and planner **Auto** (it picks the 1.7B planner) are fine. If songs come out silent or as static, run **Test GPU** in the dashboard.
+2. **Model settings**: the **API key** is made for you (as in A2). The 7900 XTX needs no GFX override in WSL. With 24 GB, **Keep everything on the GPU** and planner **Auto** (it picks the 1.7B planner) are fine. If songs come out silent or as static, run **Test GPU** in the dashboard.
 3. Click **Start**.
 
 ### B4. Run it as a service inside WSL
@@ -296,15 +296,33 @@ Exactly as A5, using the **Windows PC's** address (with mirrored networking, WSL
 
 ## Security checklist
 
-- ACE-Step has **no login of its own**. Always set the **API key** in the engine's Model settings, and the same key in Mirai Music → Settings → Connection.
+- ACE-Step has **no login of its own**, so the engine locks it with an **API key** it makes itself and hands to Mirai Music when Music connects with your engine login. Don't clear it in Model settings.
 - The engine dashboard needs your engine login; first-run setup closes 30 minutes after start.
 - Firewall rules limited to `LocalSubnet` and `100.64.0.0/10`, **Private** profile only.
 - No router port forwards. Use Tailscale for remote access.
 - Keep ports 7860 (Gradio training UI) and the cover-art server closed to the network; the steps above never open them.
 
+## Part C: AMD Radeon on native Windows (new, untested)
+
+No WSL, no Ubuntu: the engine and ACE-Step run straight on Windows 11. This follows ACE-Step's own Windows ROCm steps (`requirements-rocm.txt`). It hasn't been tried on a real card yet, so keep Part B as the fallback.
+
+**Needs:** Windows 11, an RX 7000 or RX 9000 series card (the 7900 XTX is on AMD's list; RX 6000 cards aren't, so use WSL2 for those), **AMD Software: Adrenalin Edition 26.1.1 or newer**, and about 15 GB free for the Python packages.
+
+1. Install the driver, restart Windows, then do **A1** (Node.js and Git) and **A2** (get the engine, start it, create the login) exactly as for NVIDIA.
+2. In the dashboard: **GPU type → AMD Radeon (ROCm)**, then **Install**. The engine:
+   - makes a Python 3.12 environment in `ACE-Step-1.5\venv_rocm` (uv downloads Python 3.12 if needed),
+   - installs AMD's ROCm SDK and ROCm PyTorch from `repo.radeon.com` (the wheels that `requirements-rocm.txt` names; ROCm 7.2 today), several GB,
+   - installs the rest of `requirements-rocm.txt`, then ACE-Step itself without its CUDA PyTorch,
+   - checks that PyTorch sees the card (the log shows `ROCm/HIP: … | GPU visible: True | AMD Radeon RX 7900 XTX`).
+3. **Model settings:** the 7900 XTX needs no GFX override. Keep **AMD precision float32** for the first songs. Once songs sound right, you can try **bfloat16** to halve the audio model's memory. Leave **Audio model weights** on **Full**: INT8 needs torchao, which AMD's Windows build can't run.
+4. Click **Start**, then **🩺 Test GPU**. If songs come out silent or as static, the same automatic fixes as on Linux apply (CPU decode, safe attention).
+5. Firewall, start at boot and Mirai Music: as **A3–A5**.
+
+**If the install says PyTorch can't see the GPU:** update the Adrenalin driver, restart Windows and click **Reinstall**. If it still fails, use WSL2 (Part B); the engine keeps the two installs separate.
+
 ## What the engine doesn't do on Windows yet
 
-- **AMD on native Windows:** the engine's install step for this case only runs ACE-Step's `requirements-rocm.txt`. That file lists AMD's ROCm SDK and PyTorch wheels as manual steps in comments, so the engine never installs them, and the model would fall back to a build without ROCm. Use WSL2 (Part B) for Radeon cards until this is fixed.
+- **Tested AMD on native Windows:** Part C is new. Report what the install log says if it fails.
 - **AMD GPU stats on native Windows:** GPU name, memory use and temperature come from `nvidia-smi` or `rocm-smi`/sysfs; native Windows has neither for AMD, so the dashboard can't size the planner or takes from VRAM there.
 - **Boot without sign-in** isn't built into `start-engine.ps1` (its `-InstallStartup` is at sign-in). Use the scheduled task in A4 or B5.
 - `-OpenFirewall` opens 8010 and 8001 to any address on Private networks; it doesn't add the LAN/Tailscale limit, or the Hyper-V rule WSL needs.
@@ -315,6 +333,6 @@ Exactly as A5, using the **Windows PC's** address (with mirrored networking, WSL
 |---|---|
 | Music says the engine is offline | `curl http://<gpu-pc>:8010/health` from the Music machine. If it times out: firewall rule, network marked Public, or (WSL) the Hyper-V rule. |
 | Engine OK, ACE-Step offline | The model isn't started (dashboard → Start), or 8001 is missing from the firewall rule. |
-| 401 from ACE-Step | The API key in Mirai Music doesn't match the engine's Model settings. |
+| 401 from ACE-Step, or "ACE-Step asks for an API key" in Music | Music has an old key. In Music → Settings → **Engine (GPU)**, connect again; Music fetches the key. Without the engine, copy `ACESTEP_API_KEY` from ACE-Step's `.env` into Settings → Connection. |
 | WSL: dashboard works on the PC but not from other machines | `networkingMode=mirrored` missing or WSL not restarted (`wsl --shutdown`); the Hyper-V rule from B6. |
 | WSL: "no /dev/dxg" or no GPU | Update the Adrenalin driver and `wsl --update`; re-check `rocminfo`. |

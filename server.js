@@ -9,8 +9,9 @@ import path from 'node:path';
 import { spawn, execFile } from 'node:child_process';
 import { randomBytes, timingSafeEqual, scryptSync, createHash } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
+import { parseWindowsRocmWheels } from './lib/winrocm.js';
 
-const VERSION = '0.9.0';
+const VERSION = '0.10.0';
 const IS_WIN = process.platform === 'win32';
 // WSL2 on Windows: the GPU appears as /dev/dxg (no /dev/kfd, no /sys/class/drm cards)
 const IS_WSL = process.platform === 'linux' && (fs.existsSync('/dev/dxg') || /microsoft/i.test((() => { try { return fs.readFileSync('/proc/version', 'utf8'); } catch { return ''; } })()));
@@ -35,7 +36,8 @@ const DEFAULT_ENV = {
   ACESTEP_API_KEY: '',
   MIRAI_MEMORY: 'auto', // auto | save | off (translated to ACE-Step offload flags)
   MIRAI_VAE: 'auto',     // where audio is decoded: auto (GPU, CPU after a silent result) | gpu | cpu
-  MIRAI_ROCM_DTYPE: 'float32', // AMD only: float32 (safest) | float16 (half the memory)
+  MIRAI_ROCM_DTYPE: 'float32', // AMD only: float32 (safest) | float16 (half the memory) | bfloat16 (half the memory, float32's range; opt-in, untested)
+  MIRAI_INT8: 'off',     // on: INT8 weights for the audio model (torchao), about half its GPU memory. Opt-in, untested on AMD
   MIRAI_TRAIN_DTYPE: 'bfloat16', // AMD only: precision while training a style (float16 overflows → NaN)
   MIRAI_ATTN: 'auto',    // attention kernels: auto (fast, safe after a bad song / failed GPU test) | fast | safe
   MIRAI_SECOND_MODEL: 'swap', // second audio model: swap (load it only when a song asks for it) | keep (both stay in GPU memory)
@@ -45,14 +47,19 @@ const EDITABLE_ENV = [...Object.keys(DEFAULT_ENV), 'ACESTEP_CONFIG_PATH2', 'ACES
 // .env it writes must also clear them when they no longer apply.
 const DERIVED_ENV = ['ACESTEP_INIT_LLM', 'ACESTEP_ON_DEMAND_MODEL_LOAD', 'ACESTEP_QUEUE_WORKERS', 'ACESTEP_API_WORKERS'];
 
+const newAceKey = () => `mirai-${randomBytes(24).toString('base64url')}`;
 function loadState() {
   let s = {};
   try { s = JSON.parse(fs.readFileSync(STATE_FILE, 'utf8')); } catch { /* first run */ }
   // 0.9.0: the planner used to default to 1.7B on every card. Installs still on that old default move to
   // Auto, which sizes the planner to the GPU (0.6B on 8–13 GB cards). A planner picked by hand is kept.
   if ((s.envRev || 0) < 2 && s.env?.ACESTEP_LM_MODEL_PATH === 'acestep-5Hz-lm-1.7B') s.env.ACESTEP_LM_MODEL_PATH = 'auto';
+  // 0.10.0: ACE-Step listens on the whole network, so lock it with a key. New installs and upgrades
+  // without a key get one; Mirai Music picks it up when it connects (GET /ace-key, or /auth/token).
+  // A key set by hand is kept, and clearing it later in Model settings sticks.
+  if ((s.envRev || 0) < 3 && !s.env?.ACESTEP_API_KEY) s.env = { ...(s.env || {}), ACESTEP_API_KEY: newAceKey() };
   return {
-    envRev: 2,
+    envRev: 3,
     token: process.env.ENGINE_TOKEN || s.token || randomBytes(18).toString('base64url'),
     autoStart: s.autoStart ?? true,
     autoRestart: s.autoRestart ?? true,
@@ -408,15 +415,31 @@ function pythonSteps(backend) {
   const uv = () => findUv();
   const py = () => rocmPython();
   if (IS_WIN) {
-    // ACE-Step's Windows ROCm route: Python 3.12 venv + requirements-rocm.txt (AMD's wheels).
+    // ACE-Step's Windows ROCm route (requirements-rocm.txt): Python 3.12, AMD's ROCm SDK and PyTorch wheels
+    // from repo.radeon.com, then the other packages. requirements-rocm.txt only lists AMD's wheels in its
+    // comments, so the engine installs them itself, in the same order.
     return [
       ['Creating Python 3.12 environment for ROCm', async () => {
+        // A venv left over from an NVIDIA install has CUDA PyTorch in it; start clean.
+        if (state.installedBackend && state.installedBackend !== 'amd') await fsp.rm(rocmVenvDir(), { recursive: true, force: true });
         await run('install', uv(), ['venv', '--python', '3.12', '--allow-existing', rocmVenvDir()], { cwd: ACE_DIR });
       }],
-      ['Installing ROCm PyTorch + ACE-Step (requirements-rocm.txt)', async () => {
+      ['Installing AMD\'s ROCm SDK and ROCm PyTorch (a few GB)', async () => {
+        if (await torchHasHip(py())) { log('manager', 'ROCm PyTorch is already installed: keeping it'); return; }
+        const w = windowsRocmWheels();
+        log('manager', `From ${w.fromFile ? 'requirements-rocm.txt' : 'the engine\'s built-in list (ROCm 7.2)'}: ${[...w.sdk, ...w.torch].map((u) => u.split('/').pop()).join(', ')}`);
+        await run('install', uv(), ['pip', 'install', '--python', py(), '--no-cache', ...w.sdk], { cwd: ACE_DIR });
+        await run('install', uv(), ['pip', 'install', '--python', py(), '--no-cache', ...w.torch], { cwd: ACE_DIR });
+      }],
+      ['Installing ACE-Step (requirements-rocm.txt)', async () => {
         if (!fs.existsSync(path.join(ACE_DIR, 'requirements-rocm.txt'))) throw new Error('requirements-rocm.txt not found in ACE-Step. Update ACE-Step first');
         await run('install', uv(), ['pip', 'install', '--python', py(), '-r', 'requirements-rocm.txt'], { cwd: ACE_DIR });
-        await run('install', uv(), ['pip', 'install', '--python', py(), '--no-sources', '-e', '.'], { cwd: ACE_DIR });
+        // --no-deps: ACE-Step's own package list pins CUDA PyTorch on Windows, which would replace AMD's.
+        await run('install', uv(), ['pip', 'install', '--python', py(), '--no-sources', '--no-deps', '-e', '.'], { cwd: ACE_DIR });
+      }],
+      ['Checking that PyTorch sees the AMD GPU', async () => {
+        await run('install', py(), ['-c', 'import torch; ok = torch.cuda.is_available(); print("ROCm/HIP:", torch.version.hip, "| GPU visible:", ok, "|", torch.cuda.get_device_name(0) if ok else "none"); import sys; sys.exit(0 if ok and torch.version.hip else 3)'], { cwd: ACE_DIR, env: rocmEnv() })
+          .catch(() => log('manager', '⚠ PyTorch can\'t see the AMD GPU. Update the AMD driver (Adrenalin 26.1.1 or newer), restart Windows, then click Reinstall. Native Windows needs an RX 7000 / RX 9000 series card (or a Ryzen AI chip); RX 6000 cards work under WSL2 instead.'));
       }],
       ['Recording install', async () => { autoPickAmd(); await done(); }],
     ];
@@ -487,6 +510,17 @@ function pythonSteps(backend) {
   ];
 }
 
+/** The ROCm SDK and PyTorch wheels for native Windows, read from ACE-Step's requirements-rocm.txt (see lib/winrocm.js). */
+function windowsRocmWheels(text) {
+  if (text === undefined) { try { text = fs.readFileSync(path.join(ACE_DIR, 'requirements-rocm.txt'), 'utf8'); } catch { text = ''; } }
+  return parseWindowsRocmWheels(text);
+}
+/** True when this Python already has a ROCm (HIP) build of PyTorch. */
+function torchHasHip(python) {
+  return new Promise((resolve) => execFile(python, ['-c', 'import torch; print(torch.version.hip or "")'], { timeout: 120_000, windowsHide: true },
+    (e, out) => resolve(!e && Boolean(String(out).trim()))));
+}
+
 function rocmEnv() {
   const env = { ACESTEP_LM_BACKEND: 'pt', MIOPEN_FIND_MODE: 'FAST' };
   // ACE-Step and its bundled nano-vllm are loaded straight from source (no build step needed).
@@ -494,6 +528,8 @@ function rocmEnv() {
   env.PYTHONPATH = [...paths, process.env.PYTHONPATH].filter(Boolean).join(path.delimiter);
   if (state.rocm.gfx) env.HSA_OVERRIDE_GFX_VERSION = state.rocm.gfx;
   if (IS_WSL) env.HSA_ENABLE_DXG_DETECTION = '1'; // needed by older ROCm-on-WSL releases, ignored by newer ones
+  // As ACE-Step's start_api_server_rocm.bat: no Triton/inductor compiler on Windows ROCm, and quiet tokenizers.
+  if (IS_WIN) Object.assign(env, { TORCH_COMPILE_BACKEND: 'eager', TOKENIZERS_PARALLELISM: 'false' });
   if (state.rocm.device !== '') env.HIP_VISIBLE_DEVICES = state.rocm.device;
   return env;
 }
@@ -602,6 +638,7 @@ function memoryEnv() {
     Object.assign(env, { ACESTEP_OFFLOAD_TO_CPU: 'false', ACESTEP_OFFLOAD_DIT_TO_CPU: 'false', ACESTEP_LM_OFFLOAD_TO_CPU: 'false', ACESTEP_INIT_LLM: 'false' });
     // Training in float16 overflows (loss becomes NaN); bfloat16 has float32's range at float16's size.
     if (state.installedBackend === 'amd') { env.ACESTEP_ROCM_DTYPE = ['float32', 'bfloat16', 'float16'].includes(state.env.MIRAI_TRAIN_DTYPE) ? state.env.MIRAI_TRAIN_DTYPE : 'bfloat16'; env.ACESTEP_USE_FLASH_ATTENTION = 'false'; }
+    env.MIRAI_INT8 = 'off'; // LoRA training needs the full-precision weights
     if ((state.env.MIRAI_ATTN || 'auto') === 'safe' || ((state.env.MIRAI_ATTN || 'auto') === 'auto' && state.attnSafeAuto)) env.MIRAI_ATTN = 'safe';
     return env;
   }
@@ -615,7 +652,7 @@ function memoryEnv() {
   if (vae === 'cpu' || (vae === 'auto' && state.vaeCpuAuto)) env.ACESTEP_VAE_ON_CPU = '1';
   if (vae === 'gpu') env.ACESTEP_VAE_ON_CPU = '0';
   if (state.installedBackend === 'amd') {
-    env.ACESTEP_ROCM_DTYPE = state.env.MIRAI_ROCM_DTYPE === 'float16' ? 'float16' : 'float32';
+    env.ACESTEP_ROCM_DTYPE = ['float16', 'bfloat16'].includes(state.env.MIRAI_ROCM_DTYPE) ? state.env.MIRAI_ROCM_DTYPE : 'float32';
     env.ACESTEP_USE_FLASH_ATTENTION = 'false'; // the flash-attn package isn't reliable on consumer Radeon cards
   }
   // Attention: "safe" turns off PyTorch's fused kernels (garbage/static on some ROCm GPUs) via pyhooks/sitecustomize.py
@@ -705,7 +742,9 @@ function start(p, { fromJob = false } = {}) {
   p.startedAt = Date.now();
   p.lastError = null;
   log('manager', `Starting ${p.name === 'api' ? 'ACE-Step API' : 'ACE-Step web UI'} on port ${portOf(p)}…`);
-  const child = spawn(cmd, args, { cwd: ACE_DIR, env: processEnv(p), detached: !IS_WIN, windowsHide: true });
+  const childEnv = processEnv(p);
+  if (p.name === 'api') p.keyUsed = childEnv.ACESTEP_API_KEY || '';
+  const child = spawn(cmd, args, { cwd: ACE_DIR, env: childEnv, detached: !IS_WIN, windowsHide: true });
   p.child = child;
   p.pid = child.pid;
   // If RAM runs out, let the kernel pick the model process instead of the engine, so the
@@ -773,6 +812,25 @@ async function imageHealth() {
 }
 setInterval(() => { if (procs.img.child) imageHealth(); }, 5000).unref();
 
+async function imageGenerate(request) {
+  const r = await fetch(`http://127.0.0.1:${state.image.port}/generate`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(request),
+    signal: AbortSignal.timeout(60 * 60_000), // first run downloads ~7 GB
+  });
+  const out = await r.json().catch(() => ({}));
+  if (!r.ok) throw new Error(out.error || `Cover-art server returned ${r.status}`);
+  return out;
+}
+/** The same request at most 768 px on the long side (same shape), in low-VRAM mode, one image at a time. */
+function smallerImage(req) {
+  const w = Number(req.width) || 1024, h = Number(req.height) || 1024;
+  const k = Math.min(1, 768 / Math.max(w, h));
+  const r8 = (v) => Math.max(256, Math.round((v * k) / 8) * 8);
+  return { ...req, width: r8(w), height: r8(h), low_vram: true };
+}
+
 async function runImageQueue() {
   if (imageBusy) return;
   imageBusy = true;
@@ -795,14 +853,17 @@ async function runImageQueue() {
           await new Promise((r) => setTimeout(r, 1500));
         }
         log('manager', `Making ${j.request.count || 1} cover image(s)…`);
-        const r = await fetch(`http://127.0.0.1:${state.image.port}/generate`, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify(j.request),
-          signal: AbortSignal.timeout(60 * 60_000), // first run downloads ~7 GB
-        });
-        const out = await r.json().catch(() => ({}));
-        if (!r.ok) throw new Error(out.error || `Cover-art server returned ${r.status}`);
+        let out;
+        try { out = await imageGenerate(j.request); }
+        catch (err) {
+          if (!/out of memory/i.test(err.message)) throw err;
+          // Out of GPU memory (often next to the music model): once more, smaller and with the image
+          // model kept in system RAM, moving each part to the GPU only while it works.
+          const retry = smallerImage(j.request);
+          log('manager', `Cover art ran out of GPU memory. Trying again at ${retry.width}×${retry.height} in low-VRAM mode…`);
+          out = await imageGenerate(retry);
+          out.retried = { width: retry.width, height: retry.height, lowVram: true };
+        }
         j.result = out;
         j.status = 'done';
         log('manager', `✓ Cover image(s) ready in ${Math.round((Date.now() - j.startedAt) / 1000)}s`);
@@ -976,7 +1037,7 @@ async function handleBadAudio(kind) {
   };
   const tryVae = () => { if (!vaeAuto || state.vaeCpuAuto) return false; state.vaeCpuAuto = true; saveState(); steps.push('audio decoding on the CPU'); return true; };
   const tryFloat32 = () => {
-    if (state.installedBackend !== 'amd' || state.env.MIRAI_ROCM_DTYPE !== 'float16') return false;
+    if (state.installedBackend !== 'amd' || !['float16', 'bfloat16'].includes(state.env.MIRAI_ROCM_DTYPE)) return false;
     state.env.MIRAI_ROCM_DTYPE = 'float32'; saveState(); steps.push('float32 precision'); return true;
   };
   const order = kind === 'static' ? [tryAttention, tryFloat32, tryVae] : [tryVae, tryFloat32, tryAttention];
@@ -1229,8 +1290,12 @@ const trainView = (j) => ({
 });
 const activeTraining = () => trainJobs.find((j) => ['queued', 'scanning', 'preprocessing', 'training'].includes(j.status));
 
+/** True when the running model uses the key in the settings (a new key needs a model restart). */
+const aceKeyApplied = () => !procs.api.child || (procs.api.keyUsed ?? '') === (state.env.ACESTEP_API_KEY || '');
+const aceKeyInUse = () => (procs.api.child && procs.api.keyUsed !== undefined ? procs.api.keyUsed : state.env.ACESTEP_API_KEY || '');
 async function aceApi(method, p, body, timeoutMs = 120_000) {
-  const key = state.env.ACESTEP_API_KEY;
+  // The key the running model was started with (the saved one may be newer until the model restarts).
+  const key = aceKeyInUse();
   const from = logSeq;
   let res;
   try {
@@ -1672,6 +1737,7 @@ async function status() {
       rocm: state.rocm,
       env: { ...state.env, ACESTEP_API_KEY: state.env.ACESTEP_API_KEY ? '••••••' : '' },
       hasApiKey: Boolean(state.env.ACESTEP_API_KEY),
+      apiKeyApplied: aceKeyApplied(),
     },
     gpu: await refreshGpu(),
     modelGpuMB: modelGpuMB(),
@@ -1691,6 +1757,15 @@ async function diskFree() {
 
 const routes = {
   'GET /status': async () => status(),
+  // ACE-Step's API key, for Mirai Music (it signs in with the engine token). Empty = ACE-Step is open.
+  // `key` is the one the running model accepts (the saved one once the model restarts).
+  'GET /ace-key': async () => ({ key: aceKeyInUse(), port: state.env.ACESTEP_API_PORT || '8001', applied: aceKeyApplied() }),
+  'POST /ace-key/new': async () => {
+    state.env.ACESTEP_API_KEY = newAceKey();
+    saveState();
+    log('manager', 'Made a new ACE-Step API key. Restart the model to use it; Mirai Music picks it up by itself.');
+    return { ok: true, applied: aceKeyApplied() };
+  },
   'GET /logs': async (_req, url) => {
     const after = Number(url.searchParams.get('after') || 0);
     const src = url.searchParams.get('src');
@@ -1822,7 +1897,7 @@ const server = http.createServer(async (req, res) => {
       if (url.pathname === '/auth/token') {
         // For Mirai Music's “connect with username + password”: hand back the API token.
         log('manager', `Mirai Music connected as “${u.username}”`);
-        return send(200, { token: state.token, user: u.username });
+        return send(200, { token: state.token, user: u.username, aceKey: aceKeyInUse() });
       }
       newSession(res, u.username);
       return send(200, { user: u.username });
@@ -1915,7 +1990,8 @@ server.listen(PORT, HOST, () => {
   heartbeat();
   setInterval(heartbeat, 5000).unref();
   if (process.platform === 'linux') setInterval(ramGuard, 2000).unref();
-  if (!(state.autoStart && isInstalled())) freeGpu('at engine start').catch(() => {});
+  // ENGINE_TEST_MODE=1 (the automated tests): never stop other model processes on this machine.
+  if (!(state.autoStart && isInstalled()) && process.env.ENGINE_TEST_MODE !== '1') freeGpu('at engine start').catch(() => {});
   const safeMode = process.env.ENGINE_SAFE_MODE === '1' || fs.existsSync(path.join(DATA, 'safe-mode'));
   if (state.autoStart && safeMode) {
     log('manager', 'Safe mode (ENGINE_SAFE_MODE or engine-data/safe-mode): not starting the model automatically.');

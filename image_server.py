@@ -43,7 +43,7 @@ def vram_gb():
         return 0.0
 
 
-def load():
+def load(force_low=False):
     global pipe
     from diffusers import AutoPipelineForText2Image
 
@@ -61,7 +61,7 @@ def load():
     if p is None:
         p = AutoPipelineForText2Image.from_pretrained(MODEL, **kwargs)
 
-    low = LOW_VRAM == "on" or (LOW_VRAM == "auto" and dev == "cuda" and vram_gb() < 14)
+    low = force_low or LOW_VRAM == "on" or (LOW_VRAM == "auto" and dev == "cuda" and vram_gb() < 14)
     if dev == "cuda":
         if low:
             p.enable_model_cpu_offload()  # needs `accelerate`; keeps VRAM use small
@@ -112,9 +112,13 @@ def generate(req):
     seed = req.get("seed")
     seed = int(seed) if seed not in (None, "") else random.randint(0, 2**31 - 1)
 
+    # low_vram: the engine's retry after running out of GPU memory. Reload with CPU offload if needed.
+    want_low = bool(req.get("low_vram"))
     with lock:
+        if pipe is not None and want_low and not info.get("lowVram"):
+            unload("switching to low-VRAM mode")
         if pipe is None:
-            load()
+            load(force_low=want_low)
         last_used = time.time()
         images, seeds = [], []
         # One image at a time keeps peak memory low on 8–12 GB cards.
