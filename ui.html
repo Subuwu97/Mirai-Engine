@@ -617,12 +617,17 @@
     // GPU
     if (st.gpu && st.gpu.available) {
       const acc = st.gpu.access;
-      setPill($('gpuPill'), acc && !acc.ok ? 'warn' : 'ok', (st.gpu.vendor === 'amd' ? 'AMD · ' : 'NVIDIA · ') + st.gpu.gpus.length + ' found');
+      setPill($('gpuPill'), acc && !acc.ok ? 'warn' : 'ok', (({ amd: 'AMD · ', intel: 'Intel · ' })[st.gpu.vendor] || 'NVIDIA · ') + st.gpu.gpus.length + ' found');
       $('gpuBox').innerHTML = (acc && !acc.ok ? '<div class="note warn">' + esc(acc.reason) + '</div>' : '') + st.gpu.gpus.map((g) => {
-        const pct = g.memTotalMB ? (g.memUsedMB / g.memTotalMB) * 100 : 0;
+        // Windows can't always tell memory in use, load or temperature for AMD cards: leave out what's unknown.
+        const usedKnown = g.memUsedMB != null;
+        const pct = g.memTotalMB && usedKnown ? (g.memUsedMB / g.memTotalMB) * 100 : 0;
+        const mem = !g.memTotalMB ? 'GPU memory size unknown'
+          : (usedKnown ? (g.memUsedMB / 1024).toFixed(1) + ' / ' : '') + (g.memTotalMB / 1024).toFixed(1) + ' GB VRAM' + (usedKnown ? '' : ' (in use: unknown)');
+        const extra = (g.utilization != null ? ' · ' + g.utilization + '% busy' : '') + (g.tempC != null ? ' · ' + g.tempC + '°C' : '');
         return '<div><b>' + esc(g.name) + '</b>' + (g.suggestedGfx ? ' <span class="muted small">· GFX ' + g.suggestedGfx + '</span>' : '') + '</div>' +
           '<div class="meter"><div style="width:' + pct.toFixed(1) + '%"></div></div>' +
-          '<div class="small muted">' + (g.memUsedMB / 1024).toFixed(1) + ' / ' + (g.memTotalMB / 1024).toFixed(1) + ' GB VRAM · ' + g.utilization + '% busy · ' + g.tempC + '°C</div>';
+          '<div class="small muted">' + mem + extra + '</div>';
       }).join('<hr style="border:0;border-top:1px solid var(--line);width:100%">') +
         ((st.gpu.ignored && st.gpu.ignored.length) ? '<div class="small muted">Ignored: ' + st.gpu.ignored.map(esc).join(', ') + ' (built-in graphics)</div>' : '');
     } else {

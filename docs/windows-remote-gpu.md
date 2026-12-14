@@ -21,7 +21,7 @@ Only two ports need to be reachable from the other machine: **8010** and **8001*
 
 - The engine's WSL2 route is the tested one: it installs ROCm PyTorch, swaps in the system ROCm runtime as AMD's WSL guide requires, and has the GPU test, safe-attention fallback and memory steps that keep songs coming out right.
 - The engine's **native Windows AMD install is new** (Part C). It installs AMD's ROCm SDK and PyTorch wheels the way ACE-Step's own guide does, but nobody has run it on a real Radeon yet.
-- On native Windows, AMD's PyTorch build has no `torch.distributed`, and the full ROCm stack isn't supported on Windows yet, so some libraries are left out: INT8 weights (torchao) don't work there, and the dashboard can't read the card's memory to size the planner.
+- On native Windows, AMD's PyTorch build has no `torch.distributed`, and the full ROCm stack isn't supported on Windows yet, so some libraries are left out: INT8 weights (torchao) don't work there. The dashboard reads the card's memory from Windows itself (engine 0.11.1 and newer), so the planner, takes and video clips are sized for the card as on Linux.
 
 **Plain Linux** (a dual-boot Ubuntu 24.04) is the fastest and least fiddly for a 7900 XTX, if you're willing to give the GPU PC a Linux partition. Then follow the main README instead of this guide.
 
@@ -316,6 +316,7 @@ No WSL, no Ubuntu: the engine and ACE-Step run straight on Windows 11. This foll
    - checks that PyTorch sees the card (the log shows `ROCm/HIP: … | GPU visible: True | AMD Radeon RX 7900 XTX`).
 3. **Model settings:** the 7900 XTX needs no GFX override. Keep **AMD precision float32** for the first songs. Once songs sound right, you can try **bfloat16** to halve the audio model's memory. Leave **Audio model weights** on **Full**: INT8 needs torchao, which AMD's Windows build can't run.
 4. Click **Start**, then **🩺 Test GPU**. If songs come out silent or as static, the same automatic fixes as on Linux apply (CPU decode, safe attention).
+   The **GPU** box on the dashboard should show the card's name and size, for example `AMD Radeon RX 7900 XTX · 3.1 / 24.0 GB VRAM`. The engine reads this from Windows (the driver's registry entry for the total, and the same memory counters Task Manager uses for what's in use), so it works without AMD tools. If it says *size unknown*, the install's last step asks PyTorch for the size and uses that instead. With **GPU type** on Auto, an AMD card found this way also picks the AMD install.
 5. Firewall, start at boot and Mirai Music: as **A3–A5**.
 
 **If the install says PyTorch can't see the GPU:** update the Adrenalin driver, restart Windows and click **Reinstall**. If it still fails, use WSL2 (Part B); the engine keeps the two installs separate.
@@ -323,7 +324,7 @@ No WSL, no Ubuntu: the engine and ACE-Step run straight on Windows 11. This foll
 ## What the engine doesn't do on Windows yet
 
 - **Tested AMD on native Windows:** Part C is new. Report what the install log says if it fails.
-- **AMD GPU stats on native Windows:** GPU name, memory use and temperature come from `nvidia-smi` or `rocm-smi`/sysfs; native Windows has neither for AMD, so the dashboard can't size the planner or takes from VRAM there.
+- **AMD load and temperature on native Windows:** the dashboard shows the card's name, total memory and memory in use (read from Windows), but not how busy it is or its temperature. With two or more dedicated cards, memory in use shows as unknown, because Windows lists the counters per adapter in a way the engine can't match to a card yet.
 - **Boot without sign-in** isn't built into `start-engine.ps1` (its `-InstallStartup` is at sign-in). Use the scheduled task in A4 or B5.
 - `-OpenFirewall` opens 8010 and 8001 to any address on Private networks; it doesn't add the LAN/Tailscale limit, or the Hyper-V rule WSL needs.
 
