@@ -10,8 +10,9 @@ import { spawn, execFile } from 'node:child_process';
 import { randomBytes, timingSafeEqual, scryptSync, createHash } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import { parseWindowsRocmWheels } from './lib/winrocm.js';
+import { VIDEO_MODEL, QUALITIES, clipRequest, pickTier, estimates as videoEstimates, recordTiming, shouldPauseMusic } from './lib/video.js';
 
-const VERSION = '0.10.0';
+const VERSION = '0.11.0';
 const IS_WIN = process.platform === 'win32';
 // WSL2 on Windows: the GPU appears as /dev/dxg (no /dev/kfd, no /sys/class/drm cards)
 const IS_WSL = process.platform === 'linux' && (fs.existsSync('/dev/dxg') || /microsoft/i.test((() => { try { return fs.readFileSync('/proc/version', 'utf8'); } catch { return ''; } })()));
@@ -75,6 +76,8 @@ function loadState() {
     users: Array.isArray(s.users) ? s.users : [],   // [{ username, hash, createdAt }]
     // Cover-art image model (diffusers), loaded on demand next to ACE-Step
     image: { enabled: true, model: 'cagliostrolab/animagine-xl-4.0', lowVram: 'auto', idleMinutes: 10, port: 8002, ...(s.image || {}) },
+    // Animated music-video clips (Wan 2.2 TI2V-5B). Off until turned on: it's a large download and slow on small cards.
+    video: { enabled: false, installed: false, model: VIDEO_MODEL, tier: 'auto', pauseMusic: 'auto', idleMinutes: 5, port: 8003, timings: {}, ...(s.video || {}) },
   };
 }
 const state = loadState();
@@ -259,6 +262,10 @@ const rocmPython = () => path.join(rocmVenvDir(), IS_WIN ? 'Scripts/python.exe' 
 /** Python inside ACE-Step's environment (ROCm venv for AMD, uv's .venv otherwise). */
 const envPython = () => (state.installedBackend === 'amd' ? rocmPython() : path.join(ACE_DIR, '.venv', IS_WIN ? 'Scripts/python.exe' : 'bin/python'));
 const IMAGE_SCRIPT = path.join(path.dirname(fileURLToPath(import.meta.url)), 'image_server.py');
+const VIDEO_SCRIPT = path.join(path.dirname(fileURLToPath(import.meta.url)), 'video_server.py');
+const VIDEO_DIR = path.join(DATA, 'video-clips');
+// Tests: a clip server the test runs itself on state.video.port (nothing to install or spawn).
+const VIDEO_EXTERNAL = process.env.ENGINE_VIDEO_EXTERNAL === '1';
 const SELFTEST_SCRIPT = path.join(path.dirname(fileURLToPath(import.meta.url)), 'gpu_selftest.py');
 const PYHOOKS_DIR = path.join(path.dirname(fileURLToPath(import.meta.url)), 'pyhooks');
 const hasSource = () => fs.existsSync(path.join(ACE_DIR, 'pyproject.toml'));
@@ -357,6 +364,7 @@ function installSteps() {
     ...pythonSteps(effectiveBackend()),
     ['Writing ACE-Step settings', writeAceEnv],
     ['Adding cover-art support (diffusers)', async () => { if (state.image.enabled) await installImageDeps(); }],
+    ['Adding animated-clip support (Wan 2.2)', async () => { if (state.video.enabled) await installVideoDeps(); }],
   ];
 }
 
@@ -377,6 +385,16 @@ async function installImageDeps() {
   if (!fs.existsSync(py)) throw new Error('Install ACE-Step first');
   // diffusers/accelerate/safetensors only; PyTorch and transformers come from ACE-Step's own install.
   await runUv(['pip', 'install', '--python', py, 'diffusers>=0.30', 'accelerate', 'safetensors'], { cwd: ACE_DIR });
+}
+
+async function installVideoDeps() {
+  const py = envPython();
+  if (!fs.existsSync(py)) throw new Error('Install ACE-Step first');
+  // Wan 2.2 needs a recent diffusers; ftfy cleans prompts, imageio-ffmpeg writes the mp4.
+  // The model itself (about 30 GB) downloads on the first clip, not here.
+  await runUv(['pip', 'install', '--python', py, 'diffusers>=0.35', 'accelerate', 'safetensors', 'ftfy', 'imageio', 'imageio-ffmpeg', 'sentencepiece'], { cwd: ACE_DIR });
+  state.video.installed = true;
+  saveState();
 }
 
 function autoPickAmd() {
@@ -602,11 +620,14 @@ const procs = {
   api: { name: 'api', args: ['run', 'acestep-api'], status: 'stopped', restarts: 0 },
   ui: { name: 'ui', args: ['run', 'acestep'], status: 'stopped', restarts: 0 },
   img: { name: 'img', args: [], status: 'stopped', restarts: 0 },
+  vid: { name: 'vid', args: [], status: 'stopped', restarts: 0 },
 };
-const portOf = (p) => (p.name === 'api' ? Number(state.env.ACESTEP_API_PORT || 8001) : p.name === 'img' ? Number(state.image.port) : state.uiPort);
+const portOf = (p) => (p.name === 'api' ? Number(state.env.ACESTEP_API_PORT || 8001) : p.name === 'img' ? Number(state.image.port) : p.name === 'vid' ? Number(state.video.port) : state.uiPort);
+const PROC_LABEL = { api: 'ACE-Step API', ui: 'ACE-Step web UI', img: 'the cover-art model', vid: 'the video-clip model' };
 
 function launchCommand(p) {
   if (p.name === 'img') return { cmd: envPython(), args: [IMAGE_SCRIPT] };
+  if (p.name === 'vid') return { cmd: envPython(), args: [VIDEO_SCRIPT] };
   if (state.installedBackend === 'amd') {
     // Never `uv run` here: it would swap ROCm PyTorch for CUDA PyTorch.
     const args = p.name === 'api' ? ['acestep/api_server.py'] : ['-m', 'acestep.acestep_v15_pipeline', '--port', String(state.uiPort)];
@@ -673,6 +694,13 @@ function onGpuOom() {
     return;
   }
   if (Date.now() - oomStepAt < 20_000) return; // one step per incident (the traceback is many lines)
+  // A loaded video-clip model (idle) holds GPU memory too: free it first.
+  if (procs.vid.child && !videoBusy) {
+    oomStepAt = Date.now();
+    log('manager', '⚠ The GPU ran out of memory while the video-clip model was loaded. Unloading it; Mirai Music retries the song.');
+    stop(procs.vid).catch(() => {});
+    return;
+  }
   // The cover-art model can hold several GB for minutes after a cover. Free it before slowing the music model down.
   if (procs.img.child) {
     oomStepAt = Date.now();
@@ -724,6 +752,14 @@ function processEnv(p) {
     env.IMG_LOW_VRAM = state.image.lowVram;
     env.IMG_IDLE_MIN = String(state.image.idleMinutes);
   }
+  if (p.name === 'vid') {
+    env.VID_MODEL = state.video.model;
+    env.VID_PORT = String(state.video.port);
+    env.VID_TIER = state.video.tier;
+    env.VID_IDLE_MIN = String(state.video.idleMinutes);
+    env.VID_OUT = VIDEO_DIR;
+    if (process.env.VID_DTYPE) env.VID_DTYPE = process.env.VID_DTYPE;
+  }
   env.PYTHONUNBUFFERED = '1';
   return env;
 }
@@ -741,7 +777,7 @@ function start(p, { fromJob = false } = {}) {
   p.status = 'starting';
   p.startedAt = Date.now();
   p.lastError = null;
-  log('manager', `Starting ${p.name === 'api' ? 'ACE-Step API' : 'ACE-Step web UI'} on port ${portOf(p)}…`);
+  log('manager', `Starting ${PROC_LABEL[p.name] || p.name} on port ${portOf(p)}…`);
   const childEnv = processEnv(p);
   if (p.name === 'api') p.keyUsed = childEnv.ACESTEP_API_KEY || '';
   const child = spawn(cmd, args, { cwd: ACE_DIR, env: childEnv, detached: !IS_WIN, windowsHide: true });
@@ -901,6 +937,205 @@ function scheduleImageUnload() {
   imageUnloadTimer.unref?.();
 }
 
+// ---------------------------------------------------------------------------
+// Animated music-video clips (Wan 2.2 TI2V-5B): one clip at a time, the clip server is started
+// on demand. On cards where it can't share the GPU with the music model, the music model waits
+// (after the song it's making) and comes back when the clips are done.
+// ---------------------------------------------------------------------------
+const videoQueue = []; // { id, status, quality, aspect, prompt, seed, input, output, result, error, progress, createdAt, startedAt, finishedAt }
+const videoInfo = { loaded: false, loading: false, tier: null, progress: null };
+let videoBusy = false;
+let videoWaiting = null;        // what the queue is waiting for, in words
+let musicPausedForVideo = false;
+let musicResumeTimer = null;
+
+async function videoHealth() {
+  try {
+    const r = await fetch(`http://127.0.0.1:${state.video.port}/health`, { signal: AbortSignal.timeout(2000) });
+    if (!r.ok) return null;
+    const j = await r.json();
+    Object.assign(videoInfo, j);
+    return j;
+  } catch { return null; }
+}
+setInterval(() => { if (procs.vid.child || (VIDEO_EXTERNAL && videoBusy)) videoHealth(); }, 3000).unref();
+
+function videoStatus() {
+  const mb = modelGpuMB();
+  const tier = pickTier(mb, state.video.tier);
+  const est = videoEstimates({ mb, vendor: gpuCache.info?.vendor, tier, timings: state.video.timings || {}, ramTotalMB: memoryInfo().totalMB });
+  const running = videoQueue.find((j) => j.status === 'running');
+  return {
+    enabled: state.video.enabled, installed: Boolean(state.video.installed || VIDEO_EXTERNAL), model: state.video.model,
+    tierSetting: state.video.tier, ...est,
+    pausesMusic: shouldPauseMusic(mb, state.video.pauseMusic),
+    proc: procView(procs.vid), loaded: Boolean(videoInfo.loaded), loading: Boolean(videoInfo.loading),
+    busy: videoBusy, waiting: videoWaiting, musicPaused: musicPausedForVideo,
+    queued: videoQueue.filter((j) => j.status === 'queued').length,
+    running: running ? { id: running.id, progress: running.progress ?? null } : null,
+  };
+}
+
+async function aceIdle() {
+  if (!procs.api.child || procs.api.status !== 'running') return true;
+  try {
+    const s = await aceApi('GET', '/v1/stats', null, 5000);
+    const jobs = s.jobs || {};
+    return !(Number(jobs.queued) || 0) && !(Number(jobs.running) || 0);
+  } catch { return true; }
+}
+
+async function videoGenerate(request) {
+  const r = await fetch(`http://127.0.0.1:${state.video.port}/generate`, {
+    method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(request),
+    signal: AbortSignal.timeout(3 * 60 * 60_000), // the first clip downloads ~30 GB
+  });
+  const out = await r.json().catch(() => ({}));
+  if (!r.ok) throw new Error(out.error || `Video-clip server returned ${r.status}`);
+  return out;
+}
+
+async function ensureVideoServer() {
+  if (VIDEO_EXTERNAL) { if (!(await videoHealth())) throw new Error('The test clip server is not running'); return; }
+  if (!procs.vid.child) { log('manager', 'Starting the video-clip model…'); start(procs.vid, { fromJob: true }); }
+  const t0 = Date.now();
+  while (!(await videoHealth())) {
+    if (!procs.vid.child && !procs.vid.restartTimer) throw new Error(procs.vid.lastError ? `Video-clip server stopped: ${procs.vid.lastError}` : 'Video-clip server stopped. Check the engine log');
+    if (Date.now() - t0 > 3 * 60_000) throw new Error('The video-clip server didn\'t start. Check the engine log');
+    await sleep(1500);
+  }
+}
+
+async function runVideoQueue() {
+  if (videoBusy) return;
+  videoBusy = true;
+  clearTimeout(musicResumeTimer);
+  try {
+    for (;;) {
+      const j = videoQueue.find((x) => x.status === 'queued');
+      if (!j) break;
+      // Style training needs the whole GPU: clips wait for it.
+      while (activeTraining()) { videoWaiting = 'waiting for a style to finish training'; await sleep(5000); }
+      const mb = modelGpuMB();
+      const tier = pickTier(mb, state.video.tier);
+      if (shouldPauseMusic(mb, state.video.pauseMusic) && procs.api.child && !musicPausedForVideo) {
+        videoWaiting = 'waiting for the song being made to finish';
+        const t0 = Date.now();
+        while (!(await aceIdle()) && Date.now() - t0 < 60 * 60_000) await sleep(3000);
+        log('manager', 'Pausing the music model while video clips are made (this GPU can\'t hold both). It comes back when the clips are done.');
+        musicPausedForVideo = true;
+        await stop(procs.api);
+      }
+      if (procs.img.child) { log('manager', 'Stopping the cover-art model to make room for video clips'); await stop(procs.img); }
+      if (j.status !== 'queued') continue; // cancelled while waiting
+      videoWaiting = null;
+      j.status = 'running';
+      j.startedAt = Date.now();
+      j.progress = 0;
+      const tick = setInterval(() => { if (videoInfo.progress != null) j.progress = videoInfo.progress; }, 1000);
+      try {
+        await ensureVideoServer();
+        const base = clipRequest(j.quality, j.aspect);
+        const req = { ...base, image: j.input, prompt: j.prompt, seed: j.seed, output: j.output, tier };
+        log('manager', `Making a ${base.width}×${base.height} video clip (${QUALITIES[base.quality].label}, ${tier} mode)…`);
+        let out;
+        try { out = await videoGenerate(req); }
+        catch (err) {
+          if (!/out of memory/i.test(err.message) || (tier === 'low' && base.quality === 'fast')) throw err;
+          // Once more in the slowest, smallest setup: model streamed from RAM, Fast size.
+          const small = clipRequest('fast', j.aspect);
+          log('manager', `The video clip ran out of GPU memory. Trying again at ${small.width}×${small.height}, streaming the model from RAM…`);
+          out = await videoGenerate({ ...req, ...small, tier: 'low' });
+          out.retried = { quality: 'fast', tier: 'low' };
+        }
+        if (!out.retried && out.seconds) { recordTiming(state.video.timings, `${out.tier || tier}:${base.quality}:${j.aspect}`, out.seconds, out.peakMB); saveState(); }
+        j.result = { seconds: out.seconds, width: out.width, height: out.height, frames: out.frames, fps: out.fps, tier: out.tier, seed: out.seed, retried: out.retried || null };
+        if (out.file && path.resolve(out.file) !== path.resolve(j.output) && fs.existsSync(out.file)) await fsp.rename(out.file, j.output);
+        if (!fs.existsSync(j.output)) throw new Error('The clip server finished but no video file was written');
+        j.status = 'done';
+        j.progress = 1;
+        log('manager', `✓ Video clip ready in ${Math.round((Date.now() - j.startedAt) / 1000)}s`);
+      } catch (err) {
+        j.status = 'failed';
+        j.error = err.message;
+        log('manager', `✕ Video clip failed: ${err.message}`);
+      } finally {
+        clearInterval(tick);
+        fs.rm(j.input, { force: true }, () => {});
+      }
+      j.finishedAt = Date.now();
+    }
+  } finally {
+    videoBusy = false;
+    videoWaiting = null;
+    // Give Mirai Music a moment to send the next batch before bringing the music model back.
+    if (musicPausedForVideo) musicResumeTimer = setTimeout(resumeMusicAfterVideo, VIDEO_EXTERNAL ? 500 : 15_000);
+    const cutoff = Date.now() - 2 * 3600_000;
+    for (let i = videoQueue.length - 1; i >= 0; i--) {
+      const x = videoQueue[i];
+      if (x.finishedAt && x.finishedAt < cutoff) { fs.rm(x.output, { force: true }, () => {}); videoQueue.splice(i, 1); }
+    }
+  }
+}
+
+async function resumeMusicAfterVideo() {
+  if (videoBusy || videoQueue.some((x) => x.status === 'queued') || !musicPausedForVideo) return;
+  musicPausedForVideo = false;
+  // The clip model shares the GPU (and ~25 GB of RAM) with nothing else now: unload it first.
+  if (procs.vid.child) await stop(procs.vid);
+  if (procs.api.child) return;
+  log('manager', 'Video clips done. Starting the music model again.');
+  procs.api.restarts = 0;
+  try { await cleanStart(procs.api); } catch (e) { log('manager', `Couldn't restart the music model: ${e.message}`); }
+}
+
+const VIDEO_UPLOAD_MAX = 25 * 1024 * 1024;
+async function handleVideo(req, url, res, send) {
+  if (url.pathname === '/video/clips' && req.method === 'POST') {
+    if (!state.video.enabled) throw httpError(400, 'Animated clips are turned off in the engine settings');
+    if (!VIDEO_EXTERNAL && !isInstalled()) throw httpError(400, 'Install ACE-Step on the engine first (video clips use the same Python environment)');
+    if (!VIDEO_EXTERNAL && !state.video.installed) throw httpError(400, 'Animated-clip support isn\'t installed on the engine yet. Click Install in the engine\'s Video clips section');
+    const q = url.searchParams;
+    const quality = QUALITIES[q.get('quality')] ? q.get('quality') : 'fast';
+    const aspect = ['16:9', '9:16', '1:1'].includes(q.get('aspect')) ? q.get('aspect') : '16:9';
+    const id = randomBytes(8).toString('hex');
+    await fsp.mkdir(path.join(VIDEO_DIR, 'in'), { recursive: true });
+    const input = path.join(VIDEO_DIR, 'in', `${id}.img`);
+    let size = 0;
+    await new Promise((resolve, reject) => {
+      const w = fs.createWriteStream(input);
+      req.on('data', (c) => { size += c.length; if (size > VIDEO_UPLOAD_MAX) { req.destroy(); w.destroy(); reject(httpError(413, 'Picture too large (25 MB at most)')); } });
+      req.pipe(w); w.on('finish', resolve); w.on('error', reject); req.on('error', reject);
+    });
+    if (!size) { fs.rm(input, { force: true }, () => {}); throw httpError(400, 'Send the picture as the request body'); }
+    const seed = q.get('seed') !== null && q.get('seed') !== '' && Number.isFinite(Number(q.get('seed'))) ? Math.floor(Number(q.get('seed'))) : null;
+    const j = {
+      id, status: 'queued', quality, aspect, prompt: String(q.get('prompt') || '').slice(0, 1500), seed,
+      input, output: path.join(VIDEO_DIR, `${id}.mp4`), createdAt: Date.now(), progress: null,
+    };
+    videoQueue.push(j);
+    runVideoQueue();
+    send(201, { jobId: id, position: videoQueue.filter((x) => x.status === 'queued').length, estimate: videoStatus().qualities[quality] });
+    return true;
+  }
+  const m = /^\/video\/jobs\/([a-f0-9]{16})(\/file)?$/.exec(url.pathname);
+  if (m && req.method === 'GET') {
+    const j = videoQueue.find((x) => x.id === m[1]);
+    if (!j) { send(404, { error: 'No such clip (finished clips are kept for two hours)' }); return true; }
+    if (m[2]) {
+      if (j.status !== 'done' || !fs.existsSync(j.output)) { send(409, { error: 'The clip isn\'t ready' }); return true; }
+      const st = fs.statSync(j.output);
+      res.writeHead(200, { 'Content-Type': 'video/mp4', 'Content-Length': st.size, 'Access-Control-Allow-Origin': '*' });
+      fs.createReadStream(j.output).pipe(res);
+      return true;
+    }
+    const position = j.status === 'queued' ? videoQueue.filter((x) => x.status === 'queued').indexOf(j) + 1 : 0;
+    send(200, { id: j.id, status: j.status, error: j.error || null, position, progress: j.progress, waiting: j.status === 'queued' ? videoWaiting : null, quality: j.quality, aspect: j.aspect, ...(j.result || {}) });
+    return true;
+  }
+  return false;
+}
+
 function stop(p) {
   p.wanted = false;
   clearTimeout(p.restartTimer);
@@ -951,7 +1186,7 @@ function leftoverModelProcs(table = procTable()) {
   const isOurs = (t) => { for (let x = t, i = 0; x && i < 64; x = byPid.get(x.ppid), i++) if (ours.has(x.pid)) return true; return false; };
   const aceReal = (() => { try { return fs.realpathSync(ACE_DIR); } catch { return ACE_DIR; } })();
   return table.filter((t) => !isOurs(t) && (
-    /acestep[-_]api|acestep\.api|acestep_v15_pipeline|image_server\.py|acestep\/api_server/.test(t.cmd) ||
+    /acestep[-_]api|acestep\.api|acestep_v15_pipeline|image_server\.py|video_server\.py|acestep\/api_server/.test(t.cmd) ||
     ((t.cwd === ACE_DIR || t.cwd === aceReal) && /python|uv\b/.test(t.cmd))
   ));
 }
@@ -1397,6 +1632,7 @@ async function runTraining(j) {
     if (!procs.api.child || procs.api.status !== 'running') throw new Error('Start the music model (ACE-Step API) first. Training uses it');
     // Training needs the whole GPU: unload the cover-art model and stop leftover model processes from earlier runs.
     if (procs.img.child) { log('manager', `Style “${j.name}”: stopping the cover-art model to free GPU memory for training`); await stop(procs.img); }
+    if (procs.vid.child && !videoBusy) { log('manager', `Style “${j.name}”: stopping the video-clip model to free GPU memory for training`); await stop(procs.vid); }
     const left = leftoverModelProcs();
     if (left.length) {
       for (const t of left) { try { process.kill(t.pid, 'SIGKILL'); } catch { /* gone */ } }
@@ -1680,7 +1916,7 @@ function ramGuard() {
   const m = memoryInfo();
   const floor = Number(process.env.ENGINE_RAM_FLOOR_MB) || Math.max(1024, Math.round(m.totalMB * 0.06)); // keep at least ~6% (min 1 GB) free for the system
   if (m.availableMB >= floor) return;
-  const running = [procs.api, procs.img, procs.ui].filter((p) => p.child);
+  const running = [procs.api, procs.img, procs.vid, procs.ui].filter((p) => p.child);
   if (!running.length || Date.now() - ramGuardAt < 15_000) return;
   ramGuardAt = Date.now(); lastRamKill = Date.now();
   log('manager', `⚠ Server RAM almost full (${(m.availableMB / 1024).toFixed(1)} GB free of ${(m.totalMB / 1024).toFixed(1)} GB). Stopping the model to keep the server responsive. Use a smaller model or LM, or turn off Save memory.`);
@@ -1727,11 +1963,13 @@ async function status() {
     lastUnexpectedExit,
     training: (() => { const a = activeTraining(); return a ? { id: a.id, name: a.name, status: a.status, stage: a.stage, progress: a.progress } : null; })(),
     imageJobs: { queued: imageQueue.filter((j) => j.status === 'queued').length, running: imageQueue.some((j) => j.status === 'running') },
+    video: videoStatus(),
     config: {
       autoStart: state.autoStart,
       autoRestart: state.autoRestart,
       uiPort: state.uiPort,
       image: state.image,
+      video: { ...state.video, timings: undefined },
       backend: state.backend,
       installedBackend: state.installedBackend,
       rocm: state.rocm,
@@ -1806,6 +2044,14 @@ const routes = {
       if (['auto', 'on', 'off'].includes(im.lowVram)) state.image.lowVram = im.lowVram;
       if (im.idleMinutes) state.image.idleMinutes = Math.max(1, Math.min(240, Number(im.idleMinutes)));
     }
+    if (body.video) {
+      const v = body.video;
+      if (v.enabled !== undefined) state.video.enabled = Boolean(v.enabled);
+      if (v.model) state.video.model = String(v.model).trim();
+      if (['auto', 'full', 'offload', 'low'].includes(v.tier)) { if (v.tier !== state.video.tier && procs.vid.child && !videoBusy) stop(procs.vid).catch(() => {}); state.video.tier = v.tier; }
+      if (['auto', 'always', 'never'].includes(v.pauseMusic)) state.video.pauseMusic = v.pauseMusic;
+      if (v.idleMinutes) state.video.idleMinutes = Math.max(1, Math.min(240, Number(v.idleMinutes)));
+    }
     if (body.backend && ['auto', 'nvidia', 'amd', 'cpu'].includes(body.backend)) state.backend = body.backend;
     if (body.rocm) {
       if (body.rocm.gfx !== undefined) state.rocm.gfx = String(body.rocm.gfx).trim();
@@ -1831,7 +2077,7 @@ const routes = {
   'POST /gpu/reset-level': async () => { state.memLevel = 0; state.vaeCpuAuto = false; state.attnSafeAuto = false; saveState(); log('manager', 'Memory mode reset: the model will try the GPU first again'); return { ok: true }; },
   'POST /gpu/free': async () => {
     // Free everything: our own model + cover-art processes and any leftovers.
-    await Promise.all([stop(procs.api), stop(procs.img), stop(procs.ui)]);
+    await Promise.all([stop(procs.api), stop(procs.img), stop(procs.vid), stop(procs.ui)]);
     const r = await freeGpu('after stopping the model');
     return { ...r, message: r.killed.length ? `Stopped ${r.killed.length} leftover process(es)` : 'No leftover model processes found' };
   },
@@ -1852,6 +2098,13 @@ const routes = {
     imageQueue.push(j);
     runImageQueue();
     return { jobId: j.id, position: imageQueue.filter((x) => x.status === 'queued').length };
+  },
+  'POST /video/install': async () => runJob('Install animated-clip support', [['Adding animated-clip support (Wan 2.2)', installVideoDeps]]),
+  'POST /video/stop': async () => { if (videoBusy) throw httpError(409, 'A clip is being made. Wait for it or cancel the clips first'); await stop(procs.vid); return procView(procs.vid); },
+  'POST /video/cancel': async () => {
+    let n = 0;
+    for (const j of videoQueue) if (j.status === 'queued') { j.status = 'cancelled'; j.finishedAt = Date.now(); n += 1; }
+    return { cancelled: n };
   },
   'POST /logs/clear': async () => { logs.length = 0; return { ok: true }; },
 };
@@ -1956,6 +2209,7 @@ const server = http.createServer(async (req, res) => {
       return send(200, { id: j.id, status: j.status, error: j.error || null, position, ...(j.status === 'done' ? j.result : {}) });
     }
     if (url.pathname.startsWith('/train/') && await handleTraining(req, url, send)) return;
+    if (url.pathname.startsWith('/video/') && await handleVideo(req, url, res, send)) return;
     if (url.pathname === '/token' && req.method === 'GET' && who.kind === 'session') {
       return send(200, { token: state.token }); // shown on request in the dashboard (advanced)
     }
@@ -2006,7 +2260,7 @@ server.listen(PORT, HOST, () => {
 
 async function shutdown() {
   log('manager', 'Shutting down');
-  await Promise.all([stop(procs.api), stop(procs.ui), stop(procs.img)]);
+  await Promise.all([stop(procs.api), stop(procs.ui), stop(procs.img), stop(procs.vid)]);
   try { fs.rmSync(ALIVE_FILE, { force: true }); } catch { /* ignore */ }
   clearTimeout(sessionSave);
   try { fs.writeFileSync(SESSIONS_FILE, JSON.stringify(Object.fromEntries(sessions)), { mode: 0o600 }); } catch { /* ignore */ }

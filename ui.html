@@ -341,6 +341,37 @@
             <button class="btn primary" id="imgSave" disabled>Save</button>
           </div>
         </form>
+        <form class="card" id="vidForm">
+          <div class="head"><h3>🎬 Video clips (Wan 2.2)</h3><span id="vidPill" class="pill">…</span></div>
+          <p class="small muted" style="margin:0">Turns cover pictures into a few seconds of motion for Mirai Music's music videos. Optional: the first clip downloads the Wan 2.2 TI2V-5B model (about 30 GB), and on small cards it's slow. On cards under 32 GB the music model waits while clips are made, then comes back by itself.</p>
+          <div class="form">
+            <label class="f"><span>GPU memory</span>
+              <select name="tier">
+                <option value="auto">Auto (picked from the card)</option>
+                <option value="full">Everything on the GPU (40 GB+ cards)</option>
+                <option value="offload">One part at a time (16 GB+ cards)</option>
+                <option value="low">Stream from system RAM (8–16 GB cards, slow, needs ~32 GB RAM)</option>
+              </select>
+            </label>
+            <label class="f"><span>Pause the music model while clips are made</span>
+              <select name="pauseMusic">
+                <option value="auto">Auto (on cards under 32 GB)</option>
+                <option value="always">Always</option>
+                <option value="never">Never (only on very big cards)</option>
+              </select>
+            </label>
+            <label class="f"><span>Unload after idle (minutes)</span><input name="idleMinutes" type="number" min="1" max="240" /></label>
+          </div>
+          <label class="check"><input type="checkbox" name="enabled" /> Allow Mirai Music to make animated clips</label>
+          <div class="small muted" id="vidEst"></div>
+          <div class="small muted" id="vidLine"></div>
+          <div class="row" style="justify-content:flex-end">
+            <button type="button" class="btn" id="vidInstallBtn">⤓ Install support</button>
+            <button type="button" class="btn" id="vidCancelBtn">✕ Cancel waiting clips</button>
+            <button type="button" class="btn danger hidden" id="vidStopBtn">■ Unload</button>
+            <button class="btn primary" id="vidSave" disabled>Save</button>
+          </div>
+        </form>
         <div class="card">
           <h3>🔗 Connect Mirai Music</h3>
           <div class="small">ACE-Step address for <b>Settings → Connection</b>:</div>
@@ -388,6 +419,7 @@
             <button data-f="api">Model</button>
             <button data-f="ui">Web UI</button>
             <button data-f="img">Cover art</button>
+            <button data-f="vid">Video clips</button>
           </div>
           <button class="link" id="logClear">Clear</button>
         </div>
@@ -663,6 +695,30 @@
       f.lowVram.value = ic.lowVram || 'auto'; f.idleMinutes.value = ic.idleMinutes || 10; f.enabled.checked = ic.enabled !== false;
     }
 
+    // Video-clip model
+    const v = st.video, vc = st.config.video || {};
+    if (v) {
+      const vp = v.proc || {};
+      const vidUp = ['running', 'starting', 'stopping'].includes(vp.status);
+      setPill($('vidPill'), !v.enabled ? 'stopped' : v.busy ? 'running' : vidUp ? 'ok' : 'stopped',
+        !v.enabled ? 'Off' : !v.installed ? 'Not installed' : v.busy ? (v.loading ? 'Loading model…' : 'Making clips') : v.loaded ? 'Model loaded' : 'Ready');
+      const tierName = { full: 'everything on the GPU', offload: 'one part at a time', low: 'streamed from RAM' }[v.tier] || v.tier;
+      const q = v.qualities || {};
+      const fmt = (s) => s >= 90 ? Math.round(s / 60) + ' min' : s + ' s';
+      $('vidEst').textContent = 'This card: ' + tierName + '. Per clip: ' + ['fast', 'standard', 'best'].filter((k) => q[k]).map((k) =>
+        q[k].label + ' ' + q[k].width + '×' + q[k].height + ', ' + q[k].clipSeconds + ' s of video in about ' + fmt(q[k].seconds) + (q[k].measured ? '' : ' (guess)') + ', ' + q[k].vramGB + ' GB VRAM' + (q[k].fits ? '' : ' ⚠ too big')).join(' · ') +
+        (v.ramOk ? '' : ' · ⚠ needs about ' + v.ramNeedGB + ' GB of system RAM');
+      $('vidLine').textContent = (v.waiting ? v.waiting : v.running ? 'Making a clip' + (v.running.progress != null ? ' (' + Math.round(v.running.progress * 100) + '%)' : '') : '') +
+        (v.queued ? ' · ' + v.queued + ' waiting' : '') + (v.musicPaused ? ' · music model paused for clips' : '') + (vp.lastError ? ' · last exit: ' + vp.lastError : '');
+      show($('vidStopBtn'), vidUp && !v.busy);
+      $('vidInstallBtn').disabled = !st.installed || jobRunning;
+      $('vidCancelBtn').disabled = !v.queued;
+      if (!vidDirty) {
+        const f = $('vidForm').elements;
+        f.tier.value = vc.tier || 'auto'; f.pauseMusic.value = vc.pauseMusic || 'auto'; f.idleMinutes.value = vc.idleMinutes || 5; f.enabled.checked = Boolean(vc.enabled);
+      }
+    }
+
     // Connect info
     $('connAce').textContent = 'http://' + host + ':' + (env.ACESTEP_API_PORT || 8001);
     $('connEngine').textContent = location.origin;
@@ -762,6 +818,24 @@
   $('imgStartBtn').onclick = (e) => action('/image/start', 'Starting the cover-art model…', e.currentTarget);
   $('imgStopBtn').onclick = (e) => action('/image/stop', 'Cover-art model stopped', e.currentTarget);
   $('imgInstallBtn').onclick = (e) => action('/image/install', 'Installing cover-art support. Watch the log', e.currentTarget);
+
+  // ---------- video-clip model ----------
+  let vidDirty = false;
+  $('vidForm').addEventListener('input', () => { vidDirty = true; $('vidSave').disabled = false; });
+  $('vidForm').onsubmit = async (e) => {
+    e.preventDefault();
+    const f = e.currentTarget.elements;
+    const video = { tier: f.tier.value, pauseMusic: f.pauseMusic.value, idleMinutes: Number(f.idleMinutes.value) || 5, enabled: f.enabled.checked };
+    try {
+      await call('PUT', '/config', { video });
+      vidDirty = false; $('vidSave').disabled = true;
+      toast(video.enabled && st && st.video && !st.video.installed ? 'Saved. Click Install support next.' : 'Saved ✓');
+      refresh();
+    } catch (err) { toast('⚠ ' + err.message); }
+  };
+  $('vidInstallBtn').onclick = (e) => action('/video/install', 'Installing animated-clip support. Watch the log', e.currentTarget);
+  $('vidCancelBtn').onclick = (e) => action('/video/cancel', 'Waiting clips cancelled', e.currentTarget);
+  $('vidStopBtn').onclick = (e) => action('/video/stop', 'Video-clip model unloaded', e.currentTarget);
 
   // ---------- logs ----------
   async function pollLogs() {
