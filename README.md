@@ -81,6 +81,7 @@ Use this for a Radeon RX 7000/9000 card, such as an RX 7900 XTX, on Windows. The
 | Run | `uv run acestep-api`, health-checked, auto-start on boot, auto-restart on crash with backoff |
 | Web UI | `uv run acestep` on port 7860 (Gradio) for LoRA training |
 | Cover art | on-demand image model (diffusers) for Mirai Music's Cover Studio, one request at a time, unloads when idle |
+| Video clips | optional: Wan 2.2 TI2V-5B turns a cover picture into a few seconds of motion for Mirai Music's music videos, with RAM offload on small cards |
 | Status | GPU name, VRAM, usage and temperature (nvidia-smi or rocm-smi); free disk space; install state; live logs (last 3000 lines) |
 
 ## AMD Radeon (ROCm)
@@ -119,6 +120,20 @@ Mirai Music's **Cover Studio** asks the engine for artwork. The engine runs a sm
 - **If the GPU runs out of memory** while the cover-art model is loaded, the engine unloads cover art first (Mirai Music retries the song) instead of moving the music model to RAM.
 - **Default model:** `cagliostrolab/animagine-xl-4.0`, anime-focused and licensed under CreativeML Open RAIL++-M, which permits commercial use. Alternatives are SDXL 1.0 or any Hugging Face model in diffusers format.
 - **Install** adds `diffusers`, `accelerate` and `safetensors` (also re-added after an Update). The server listens on 127.0.0.1 only; Mirai Music reaches it through the engine's signed-in API (`POST /image/generate`, `GET /image/jobs/:id`).
+
+## Video clips (Wan 2.2) 🎬
+
+Optional, and off until you turn it on. Mirai Music's music-video tool can ask the engine to turn each cover picture into a short moving clip (instead of a still picture with a slow zoom). The engine runs `video_server.py` (standard library + diffusers) around **[Wan 2.2 TI2V-5B](https://huggingface.co/Wan-AI/Wan2.2-TI2V-5B-Diffusers)** (Apache 2.0) inside ACE-Step's Python environment.
+
+To turn it on: dashboard → **🎬 Video clips** → tick **Allow Mirai Music to make animated clips** → **Save** → **⤓ Install support** (adds a newer diffusers, ftfy and imageio-ffmpeg). The model itself, about 30 GB, downloads with the first clip.
+
+- **Memory tiers** (Auto picks from the card): *everything on the GPU* on 40 GB+ cards; *one part at a time* on 16 GB+ cards (e.g. RX 7900 XTX); *stream from system RAM* on 8–16 GB cards (e.g. RX 6700 XT). The RAM tiers need about **32 GB of system RAM**. The video decoder works in tiles in every tier, which keeps its peak down.
+- **Sizes:** Fast 640×352, 2 s of video, 20 steps · Standard 960×544, 3.4 s, 30 steps · Best 1280×704, 5 s, 50 steps (Wan's native 720p). 9:16 and 1:1 have matching sizes.
+- **Time and VRAM** for each size show on the dashboard and in Mirai Music. They start as a guess for the card and switch to what this machine measured after the first clips. First guesses: RX 7900 XTX about 1 min (Fast) to 25 min (Best) per clip; RX 6700 XT about 2 min (Fast) to over an hour (Best). Use Fast on small cards.
+- **Sharing the GPU:** on cards under 32 GB the music model waits (after the song it's making) while clips are made, and starts again by itself about 15 seconds after the last clip. Mirai Music holds new songs during that time. Style training goes first: clips wait for it. The cover-art model is unloaded before clips.
+- **Out of memory:** a clip that runs out of GPU memory is made again at the Fast size, streamed from RAM. If that fails too, Mirai Music uses the still picture for that part of the video.
+- **AMD:** runs in bfloat16 where the card supports it (float16 can turn frames black). If clips crawl on an older card, set `VID_DTYPE=float16` in the engine's `.env` and compare.
+- **API** (token or dashboard session): `POST /video/clips?prompt=&quality=fast|standard|best&aspect=16:9|9:16|1:1&seed=` with the picture as the request body (25 MB max) → `{ jobId, estimate }`; `GET /video/jobs/:id` (status, progress, what it waits for); `GET /video/jobs/:id/file` (the mp4, kept for two hours); `POST /video/cancel` (drops waiting clips); `POST /video/install`, `POST /video/stop`.
 
 ## GPU memory 🧠
 
@@ -213,7 +228,7 @@ Mirai Music's **My styles** tab trains a LoRA on your own songs here. Each job:
 3. keeps the adapter in `mirai_styles/<id>/lora/final` (or the newest checkpoint if stopped early) and deletes the encoded tensors to free disk.
 
 Notes:
-- For training, the engine restarts the model in **training mode**: everything on the GPU (ACE-Step's training prep mixes up CPU and GPU parts when models are offloaded to RAM) and no planner model. Afterwards it switches back to normal. On 8–12 GB AMD cards, set AMD precision to **float16** first.
+- For training, the engine restarts the model in **training mode**: everything on the GPU (ACE-Step's training prep mixes up CPU and GPU parts when models are offloaded to RAM) and no planner model. Afterwards it switches back to normal. On 8–12 GB AMD cards, set AMD precision to **float16** first. Clips (video) wait while a style trains; if a clip is being made, training starts right after it.
 - The **music model must be running** (training uses it), and song generation pauses while training. One job trains at a time; others queue.
 - Expect roughly 30 minutes to a few hours on a 12–24 GB GPU, depending on epochs and song count. 8–20 songs that sound alike work best.
 - On AMD, training runs through the same ROCm PyTorch. It works on RDNA2/3, but slower than NVIDIA.
@@ -234,11 +249,13 @@ Notes:
 | `ACE_REPO` | official GitHub repo | |
 | `UV_PATH`, `GIT_PATH` | auto-detected | |
 | `ENGINE_TEST_MODE` | – | set by the automated tests: the engine leaves other model processes on the machine alone at start |
+| `VID_DTYPE` | auto | video clips: `bfloat16` or `float16` instead of picking by the card |
+| `ENGINE_VIDEO_EXTERNAL` | – | testing only: use a clip server already running on the video port instead of starting one |
 | `ENGINE_SIMULATE_GPU_MB` | – | testing only: pretend there is one GPU with this much memory (MB), to check the Auto planner and small-card behaviour without the card |
 
 ## Tests
 
-`npm test` runs the automated tests: the ACE-Step API key (new installs, upgrades, a key set by hand, a new key) and the list of AMD wheels for native Windows. They start a throwaway engine on a free port with its own data folder, so they don't touch your install or the GPU.
+`npm test` runs the automated tests: the ACE-Step API key (new installs, upgrades, a key set by hand, a new key), the list of AMD wheels for native Windows, and video clips (sizes, tiers and estimates, the clip queue and file download, and the out-of-memory retry, against a stand-in clip server). They start a throwaway engine on a free port with its own data folder, so they don't touch your install or the GPU.
 
 ## Security
 
