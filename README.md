@@ -42,6 +42,8 @@ More options (from PowerShell in this folder, or after the `.bat`):
 | `.\start-engine.ps1 -RemoveStartup` | undo that |
 | `stop-engine.bat` / `.\start-engine.ps1 -Stop` | stop the engine **and** the model processes it started |
 
+**Using the GPU PC from another machine** (firewall limited to your network and Tailscale, start at boot, pointing Mirai Music at it): see [docs/windows-remote-gpu.md](docs/windows-remote-gpu.md).
+
 **GPU support on Windows:** NVIDIA cards work as on Linux. AMD Radeon cards aren't supported on native Windows (PyTorch's ROCm builds for Windows are still previews), so use **WSL2** for them (below).
 
 ## WSL2 (AMD Radeon on a Windows PC) 🐧
