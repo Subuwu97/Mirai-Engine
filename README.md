@@ -44,7 +44,7 @@ More options (from PowerShell in this folder, or after the `.bat`):
 
 **Using the GPU PC from another machine** (firewall limited to your network and Tailscale, start at boot, pointing Mirai Music at it): see [docs/windows-remote-gpu.md](docs/windows-remote-gpu.md).
 
-**GPU support on Windows:** NVIDIA cards work as on Linux. For AMD Radeon RX 7000/9000 cards, **WSL2** (below) is the tested route. The engine can now also install AMD's ROCm PyTorch on native Windows 11 (Adrenalin 26.1.1+, Python 3.12, ROCm 7.2), but that route hasn't been tried on a real card yet: see Part C of [docs/windows-remote-gpu.md](docs/windows-remote-gpu.md).
+**GPU support on Windows:** NVIDIA cards work as on Linux. For AMD Radeon RX 7000/9000 cards, **WSL2** (below) is the tested route. The engine can now also install AMD's ROCm PyTorch on native Windows 11 (Adrenalin 26.1.1+, Python 3.12, ROCm 7.2), but that route hasn't been tried on a real card yet. On native Windows the engine reads the card's name and memory from Windows itself, so it sizes everything for the card without AMD tools. See Part C of [docs/windows-remote-gpu.md](docs/windows-remote-gpu.md).
 
 ## WSL2 (AMD Radeon on a Windows PC) 🐧
 
@@ -255,7 +255,7 @@ Notes:
 
 ## Tests
 
-`npm test` runs the automated tests: the ACE-Step API key (new installs, upgrades, a key set by hand, a new key), the list of AMD wheels for native Windows, and video clips (sizes, tiers and estimates, the clip queue and file download, and the out-of-memory retry, against a stand-in clip server). They start a throwaway engine on a free port with its own data folder, so they don't touch your install or the GPU.
+`npm test` runs the automated tests: the ACE-Step API key (new installs, upgrades, a key set by hand, a new key), the list of AMD wheels for native Windows, reading GPU memory on native Windows (from sample Windows output), and video clips (sizes, tiers and estimates, the clip queue and file download, and the out-of-memory retry, against a stand-in clip server). They start a throwaway engine on a free port with its own data folder, so they don't touch your install or the GPU.
 
 ## Security
 

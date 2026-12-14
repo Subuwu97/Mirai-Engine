@@ -10,9 +10,10 @@ import { spawn, execFile } from 'node:child_process';
 import { randomBytes, timingSafeEqual, scryptSync, createHash } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import { parseWindowsRocmWheels } from './lib/winrocm.js';
+import { WIN_GPU_SCRIPT, parseWindowsGpus, windowsGpuInfo } from './lib/wingpu.js';
 import { VIDEO_MODEL, QUALITIES, clipRequest, pickTier, estimates as videoEstimates, recordTiming, shouldPauseMusic } from './lib/video.js';
 
-const VERSION = '0.11.0';
+const VERSION = '0.11.1';
 const IS_WIN = process.platform === 'win32';
 // WSL2 on Windows: the GPU appears as /dev/dxg (no /dev/kfd, no /sys/class/drm cards)
 const IS_WSL = process.platform === 'linux' && (fs.existsSync('/dev/dxg') || /microsoft/i.test((() => { try { return fs.readFileSync('/proc/version', 'utf8'); } catch { return ''; } })()));
@@ -68,6 +69,8 @@ function loadState() {
     backend: s.backend ?? 'auto',          // auto | nvidia | amd | cpu
     installedBackend: s.installedBackend ?? null,
     rocm: { gfx: '', device: '', torchIndex: '', ...(s.rocm || {}) },
+    // GPU size as PyTorch reported it after the last AMD install (used where no other tool can read it)
+    torchGpu: s.torchGpu || null,     // { name, totalMB, at }
     env: { ...DEFAULT_ENV, ...(s.env || {}) },
     memLevel: Math.min(Number(s.memLevel) || 0, 1), // older versions could store the CPU levels
     vaeCpuAuto: Boolean(s.vaeCpuAuto),
@@ -252,6 +255,7 @@ function amdAccess() {
 
 function detectBackend() {
   if (findTool('nvidia-smi') || fs.existsSync('/proc/driver/nvidia/version')) return 'nvidia';
+  if (IS_WIN) return gpuCache.info?.vendor === 'amd' ? 'amd' : 'cpu';
   if (IS_WSL && fs.existsSync('/dev/dxg') && (findTool('rocminfo') || fs.existsSync('/opt/rocm'))) return 'amd';
   if (findTool('rocm-smi') || findTool('amd-smi') || fs.existsSync('/dev/kfd') || sysfsGpus().some((g) => g.vendor === 'amd')) return 'amd';
   return 'cpu';
@@ -459,6 +463,7 @@ function pythonSteps(backend) {
         await run('install', py(), ['-c', 'import torch; ok = torch.cuda.is_available(); print("ROCm/HIP:", torch.version.hip, "| GPU visible:", ok, "|", torch.cuda.get_device_name(0) if ok else "none"); import sys; sys.exit(0 if ok and torch.version.hip else 3)'], { cwd: ACE_DIR, env: rocmEnv() })
           .catch(() => log('manager', '⚠ PyTorch can\'t see the AMD GPU. Update the AMD driver (Adrenalin 26.1.1 or newer), restart Windows, then click Reinstall. Native Windows needs an RX 7000 / RX 9000 series card (or a Ryzen AI chip); RX 6000 cards work under WSL2 instead.'));
       }],
+      ['Reading the GPU size from PyTorch', () => recordTorchGpu(py())],
       ['Recording install', async () => { autoPickAmd(); await done(); }],
     ];
   }
@@ -524,6 +529,7 @@ function pythonSteps(backend) {
       await run('install', py(), ['-c', 'import torch; ok = torch.cuda.is_available(); print("ROCm/HIP:", torch.version.hip, "| GPU visible:", ok, "|", torch.cuda.get_device_name(0) if ok else "none"); import sys; sys.exit(0 if ok else 3)'], { cwd: ACE_DIR, env: rocmEnv() })
         .catch(() => log('manager', '⚠ PyTorch can\'t see the GPU yet. Check that ROCm drivers work (rocm-smi) and try setting the GFX override for RDNA3 cards.'));
     }],
+    ['Reading the GPU size from PyTorch', () => recordTorchGpu(py())],
     ['Recording install', done],
   ];
 }
@@ -1328,9 +1334,17 @@ async function cleanStart(p) {
 async function gpuInfo() {
   const n = await nvidiaInfo();
   if (n.available) return n;
+  if (IS_WIN) {
+    const w = windowsGpuInfo(await windowsGpus(), { torchMB: state.torchGpu?.totalMB, torchName: state.torchGpu?.name });
+    if (w.available) return { ...w, access: amdAccess() };
+  }
   if (IS_WSL && fs.existsSync('/dev/dxg')) {
     const w = await wslAmdInfo();
-    if (w.length) return { available: true, vendor: 'amd', source: 'rocminfo (WSL)', gpus: w, ignored: [], access: amdAccess() };
+    if (w.length) {
+      // rocminfo has no memory sizes here; the size PyTorch reported after install fills in the first card.
+      if (state.torchGpu?.totalMB && !w[0].memTotalMB) w[0].memTotalMB = state.torchGpu.totalMB;
+      return { available: true, vendor: 'amd', source: 'rocminfo (WSL)', gpus: w, ignored: [], access: amdAccess() };
+    }
   }
   const sys = sysfsGpus().filter((g) => g.vendor === 'amd');
   const a = await amdInfo();
@@ -1345,6 +1359,47 @@ async function gpuInfo() {
     available: false,
     note: 'No GPU found. The engine checked nvidia-smi, rocm-smi, /dev/kfd and /sys/class/drm. If this app runs in a container, pass the GPU through; otherwise check the GPU driver is loaded.',
   };
+}
+
+/**
+ * Native Windows: adapters, total memory and memory in use, from one PowerShell call (no AMD tools needed).
+ * Cached for 10 s so the dashboard's status polling doesn't start PowerShell every time.
+ */
+let winGpuCache = { at: 0, gpus: [], pending: null };
+function windowsGpus() {
+  if (Date.now() - winGpuCache.at < 10_000) return Promise.resolve(winGpuCache.gpus);
+  if (winGpuCache.pending) return winGpuCache.pending;
+  winGpuCache.pending = new Promise((resolve) => {
+    // -EncodedCommand (UTF-16LE, base64) passes the multi-line script without any quoting trouble.
+    execFile('powershell.exe', ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-EncodedCommand', Buffer.from(WIN_GPU_SCRIPT, 'utf16le').toString('base64')],
+      { timeout: 15000, windowsHide: true, maxBuffer: 1 << 20 }, (err, out) => {
+        const gpus = parseWindowsGpus(String(out || '').trim());
+        if (err && !gpus.length && !winGpuCache.warned) {
+          winGpuCache.warned = true;
+          log('manager', `⚠ Couldn't read the GPU list from Windows: ${String(err.message).split('\n')[0]}`);
+        }
+        winGpuCache = { ...winGpuCache, at: Date.now(), gpus, pending: null };
+        resolve(gpus);
+      });
+  });
+  return winGpuCache.pending;
+}
+
+/** After an AMD install: ask PyTorch how big the GPU is, for setups where no other tool can say (Windows fallback, WSL). */
+function recordTorchGpu(python) {
+  return new Promise((resolve) => {
+    execFile(python, ['-c', 'import torch, json; ok = torch.cuda.is_available(); p = torch.cuda.get_device_properties(0) if ok else None; print(json.dumps({"name": p.name, "total": p.total_memory} if p else {}))'],
+      { cwd: ACE_DIR, env: rocmEnv(), timeout: 180_000, windowsHide: true }, (err, out) => {
+        let j = {};
+        try { j = JSON.parse(String(out || '').trim().split('\n').pop() || '{}'); } catch { /* no reading */ }
+        if (j.total > 0) {
+          state.torchGpu = { name: String(j.name || ''), totalMB: Math.round(j.total / 1048576), at: Date.now() };
+          saveState();
+          log('manager', `PyTorch sees ${state.torchGpu.name || 'the GPU'} with ${(state.torchGpu.totalMB / 1024).toFixed(1)} GB`);
+        } else log('manager', 'PyTorch didn\'t report a GPU size (the engine reads it another way where it can)');
+        resolve();
+      });
+  });
 }
 
 /** WSL: no sysfs/rocm-smi, so list Radeon agents from rocminfo. */
@@ -2241,7 +2296,7 @@ server.on('error', (err) => {
   process.exit(1);
 });
 
-server.listen(PORT, HOST, () => {
+server.listen(PORT, HOST, async () => {
   console.log(`Mirai Engine ${VERSION} on http://${HOST}:${PORT}`);
   console.log(`ACE-Step folder: ${ACE_DIR}`);
   if (!state.users.length) {
@@ -2261,6 +2316,8 @@ server.listen(PORT, HOST, () => {
   if (process.platform === 'linux') setInterval(ramGuard, 2000).unref();
   // ENGINE_TEST_MODE=1 (the automated tests): never stop other model processes on this machine.
   if (!(state.autoStart && isInstalled()) && process.env.ENGINE_TEST_MODE !== '1') freeGpu('at engine start').catch(() => {});
+  // Windows: "auto" GPU type is decided from the adapter list, so read it before the auto-start check.
+  if (IS_WIN) await refreshGpu().catch(() => {});
   const safeMode = process.env.ENGINE_SAFE_MODE === '1' || fs.existsSync(path.join(DATA, 'safe-mode'));
   if (state.autoStart && safeMode) {
     log('manager', 'Safe mode (ENGINE_SAFE_MODE or engine-data/safe-mode): not starting the model automatically.');
