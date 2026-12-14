@@ -10,7 +10,7 @@ import { spawn, execFile } from 'node:child_process';
 import { randomBytes, timingSafeEqual, scryptSync, createHash } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 
-const VERSION = '0.8.0';
+const VERSION = '0.9.0';
 const IS_WIN = process.platform === 'win32';
 // WSL2 on Windows: the GPU appears as /dev/dxg (no /dev/kfd, no /sys/class/drm cards)
 const IS_WSL = process.platform === 'linux' && (fs.existsSync('/dev/dxg') || /microsoft/i.test((() => { try { return fs.readFileSync('/proc/version', 'utf8'); } catch { return ''; } })()));
@@ -29,7 +29,7 @@ fs.mkdirSync(DATA, { recursive: true });
 // ---------------------------------------------------------------------------
 const DEFAULT_ENV = {
   ACESTEP_CONFIG_PATH: 'acestep-v15-turbo',
-  ACESTEP_LM_MODEL_PATH: 'acestep-5Hz-lm-1.7B',
+  ACESTEP_LM_MODEL_PATH: 'auto', // auto (sized to the GPU) | none (no planner) | a model name
   ACESTEP_API_HOST: '0.0.0.0',
   ACESTEP_API_PORT: '8001',
   ACESTEP_API_KEY: '',
@@ -38,13 +38,21 @@ const DEFAULT_ENV = {
   MIRAI_ROCM_DTYPE: 'float32', // AMD only: float32 (safest) | float16 (half the memory)
   MIRAI_TRAIN_DTYPE: 'bfloat16', // AMD only: precision while training a style (float16 overflows → NaN)
   MIRAI_ATTN: 'auto',    // attention kernels: auto (fast, safe after a bad song / failed GPU test) | fast | safe
+  MIRAI_SECOND_MODEL: 'swap', // second audio model: swap (load it only when a song asks for it) | keep (both stay in GPU memory)
 };
 const EDITABLE_ENV = [...Object.keys(DEFAULT_ENV), 'ACESTEP_CONFIG_PATH2', 'ACESTEP_CONFIG_PATH3'];
+// ACE-Step settings the engine works out itself (from the GPU and the choices above), so the
+// .env it writes must also clear them when they no longer apply.
+const DERIVED_ENV = ['ACESTEP_INIT_LLM', 'ACESTEP_ON_DEMAND_MODEL_LOAD', 'ACESTEP_QUEUE_WORKERS', 'ACESTEP_API_WORKERS'];
 
 function loadState() {
   let s = {};
   try { s = JSON.parse(fs.readFileSync(STATE_FILE, 'utf8')); } catch { /* first run */ }
+  // 0.9.0: the planner used to default to 1.7B on every card. Installs still on that old default move to
+  // Auto, which sizes the planner to the GPU (0.6B on 8–13 GB cards). A planner picked by hand is kept.
+  if ((s.envRev || 0) < 2 && s.env?.ACESTEP_LM_MODEL_PATH === 'acestep-5Hz-lm-1.7B') s.env.ACESTEP_LM_MODEL_PATH = 'auto';
   return {
+    envRev: 2,
     token: process.env.ENGINE_TOKEN || s.token || randomBytes(18).toString('base64url'),
     autoStart: s.autoStart ?? true,
     autoRestart: s.autoRestart ?? true,
@@ -280,13 +288,13 @@ async function writeAceEnv() {
   const file = path.join(ACE_DIR, '.env');
   let lines = [];
   try { lines = (await fsp.readFile(file, 'utf8')).split(/\r?\n/); } catch { /* new file */ }
-  const managed = new Set(Object.keys(state.env));
+  const managed = new Set([...Object.keys(state.env), ...DERIVED_ENV]);
   const kept = lines.filter((l) => {
     const k = l.split('=')[0].trim();
     return !managed.has(k) && l.trim() !== '# --- managed by Mirai Engine ---';
   });
   while (kept.length && !kept[kept.length - 1].trim()) kept.pop();
-  const block = ['# --- managed by Mirai Engine ---', ...Object.entries(state.env).filter(([k, v]) => v !== '' && !k.startsWith('MIRAI_')).map(([k, v]) => `${k}=${v}`)];
+  const block = ['# --- managed by Mirai Engine ---', ...Object.entries(aceEnv()).map(([k, v]) => `${k}=${v}`)];
   await fsp.writeFile(file, [...kept, ...(kept.length ? [''] : []), ...block, ''].join('\n'));
 }
 
@@ -490,6 +498,67 @@ function rocmEnv() {
   return env;
 }
 
+
+// ---------------------------------------------------------------------------
+// Sizing to the GPU: which planner fits, and how a second audio model is held
+// ---------------------------------------------------------------------------
+const SMALL_GPU_MB = 14 * 1024;  // 12 GB cards and smaller: unload cover art right after use
+let gpuCache = { at: 0, info: null };
+async function refreshGpu() {
+  try { gpuCache = { at: Date.now(), info: await gpuInfo() }; } catch { /* keep the last reading */ }
+  // Testing aid (like ACE-Step's MAX_CUDA_VRAM): size everything as if the GPU had this much memory.
+  const sim = Number(process.env.ENGINE_SIMULATE_GPU_MB);
+  if (sim > 0) gpuCache.info = { ...(gpuCache.info || {}), available: true, simulated: true, gpus: [{ vendor: gpuCache.info?.vendor || 'nvidia', name: `Simulated ${Math.round(sim / 1024)} GB GPU`, memTotalMB: sim, memUsedMB: 0, utilization: 0, tempC: 0 }] };
+  return gpuCache.info;
+}
+/** Total memory (MB) of the GPU that runs the model, or 0 when the engine can't tell (e.g. WSL). */
+function modelGpuMB() {
+  const g = gpuCache.info;
+  if (!g?.available || !g.gpus?.length) return 0;
+  const cards = g.gpus.filter((x) => !x.integrated);
+  const list = cards.length ? cards : g.gpus;
+  const pinned = state.installedBackend === 'amd' && state.rocm.device !== '' ? list.find((x) => String(x.rocmIndex) === state.rocm.device) : null;
+  const card = pinned || [...list].sort((a, b) => (b.memTotalMB || 0) - (a.memTotalMB || 0))[0];
+  return Number(card?.memTotalMB) || 0;
+}
+const LM_MODELS = ['acestep-5Hz-lm-0.6B', 'acestep-5Hz-lm-1.7B', 'acestep-5Hz-lm-4B'];
+/**
+ * The planner (5Hz LM) to run. Auto follows ACE-Step's own GPU table: none on cards under 7 GB,
+ * 0.6B up to 13 GB, 1.7B above. On AMD in float32 the audio model takes twice the memory, so
+ * 1.7B waits for 20 GB there.
+ */
+function resolvePlanner() {
+  const setting = state.env.ACESTEP_LM_MODEL_PATH || 'auto';
+  if (setting === 'none') return { setting, model: null, off: true, why: 'turned off in Model settings' };
+  if (setting !== 'auto') return { setting, model: setting, off: false, why: 'picked in Model settings' };
+  const mb = modelGpuMB();
+  if (!mb) return { setting, model: null, off: false, why: 'GPU size unknown, so ACE-Step picks by itself' };
+  const gb = mb / 1024;
+  const amdFp32 = state.installedBackend === 'amd' && (state.env.MIRAI_ROCM_DTYPE || 'float32') === 'float32';
+  if (gb < 7) return { setting, model: null, off: true, why: `${gb.toFixed(0)} GB GPU: too small for a planner next to the audio model` };
+  if (gb < 13 || (amdFp32 && gb < 20)) return { setting, model: 'acestep-5Hz-lm-0.6B', off: false, why: `${gb.toFixed(0)} GB GPU` };
+  return { setting, model: 'acestep-5Hz-lm-1.7B', off: false, why: `${gb.toFixed(0)} GB GPU` };
+}
+/** Second (and third) audio model: swap = loaded only when a song asks for it, keep = always loaded. */
+const secondModels = () => ['ACESTEP_CONFIG_PATH2', 'ACESTEP_CONFIG_PATH3'].map((k) => state.env[k]).filter(Boolean);
+const swapSecond = () => secondModels().length > 0 && (state.env.MIRAI_SECOND_MODEL || 'swap') === 'swap';
+
+/** ACE-Step's own settings as they should reach the model: the saved ones, resolved for this GPU. */
+function aceEnv() {
+  const out = {};
+  for (const [k, v] of Object.entries(state.env)) if (!k.startsWith('MIRAI_') && v !== '') out[k] = v;
+  const planner = resolvePlanner();
+  delete out.ACESTEP_LM_MODEL_PATH;
+  if (planner.off) out.ACESTEP_INIT_LLM = 'false';
+  else if (planner.model) out.ACESTEP_LM_MODEL_PATH = planner.model;
+  if (swapSecond()) {
+    // ACE-Step swaps the requested model in on demand; that's only safe with one worker of each kind.
+    delete out.ACESTEP_CONFIG_PATH2; delete out.ACESTEP_CONFIG_PATH3;
+    Object.assign(out, { ACESTEP_ON_DEMAND_MODEL_LOAD: 'true', ACESTEP_QUEUE_WORKERS: '1', ACESTEP_API_WORKERS: '1' });
+  }
+  return out;
+}
+
 // ---------------------------------------------------------------------------
 // Supervised processes: the REST API and (optionally) the Gradio UI
 // ---------------------------------------------------------------------------
@@ -566,8 +635,15 @@ function onGpuOom() {
     if (Date.now() - oomStepAt > 20_000) { oomStepAt = Date.now(); log('manager', '⚠ The GPU ran out of memory during style training. Training needs more memory than making songs: try fewer songs, Detail Light/Medium, AMD precision float16, or a GPU with more memory.'); }
     return;
   }
-  if ((state.env.MIRAI_MEMORY || 'auto') !== 'auto') return;
   if (Date.now() - oomStepAt < 20_000) return; // one step per incident (the traceback is many lines)
+  // The cover-art model can hold several GB for minutes after a cover. Free it before slowing the music model down.
+  if (procs.img.child) {
+    oomStepAt = Date.now();
+    log('manager', '⚠ The GPU ran out of memory while the cover-art model was loaded. Unloading cover art to make room; Mirai Music retries the song. The music model keeps its current mode.');
+    stop(procs.img).catch(() => {});
+    return;
+  }
+  if ((state.env.MIRAI_MEMORY || 'auto') !== 'auto') return;
   const level = state.memLevel || 0;
   // Auto only goes as far as "GPU + RAM". The CPU modes load the whole server and are only used when picked by hand.
   if (level >= 1) {
@@ -591,8 +667,9 @@ const cpuBudget = () => Math.max(1, Math.floor(os.cpus().length * (Number(proces
 
 function processEnv(p) {
   const env = { ...process.env, ...(state.installedBackend === 'amd' ? rocmEnv() : {}) };
-  for (const [k, v] of Object.entries(state.env)) if (v !== '') env[k] = v; else delete env[k];
-  Object.assign(env, memoryEnv());
+  for (const k of [...Object.keys(state.env), ...DERIVED_ENV]) delete env[k];
+  for (const [k, v] of Object.entries(state.env)) if (k.startsWith('MIRAI_') && v !== '') env[k] = v;
+  Object.assign(env, aceEnv(), memoryEnv());
   env.PYTHONPATH = [PYHOOKS_DIR, env.PYTHONPATH].filter(Boolean).join(path.delimiter);
   if (fs.existsSync(path.join(FFMPEG_DIR, 'ffmpeg'))) env.PATH = [FFMPEG_DIR, env.PATH].filter(Boolean).join(path.delimiter);
   // torchaudio.save needs torchcodec on recent versions (missing on ROCm): fall back to soundfile (pyhooks/sitecustomize.py)
@@ -738,10 +815,29 @@ async function runImageQueue() {
     }
   } finally {
     imageBusy = false;
+    scheduleImageUnload();
     // Forget finished jobs after an hour (results are fetched within seconds normally).
     const cutoff = Date.now() - 3600_000;
     for (let i = imageQueue.length - 1; i >= 0; i--) if (imageQueue[i].finishedAt && imageQueue[i].finishedAt < cutoff) imageQueue.splice(i, 1);
   }
+}
+
+/**
+ * On 12 GB cards and smaller, don't keep the cover-art model loaded for its full idle time:
+ * stop it a minute after the last cover, so the next song gets the GPU back.
+ */
+let imageUnloadTimer = null;
+function scheduleImageUnload() {
+  clearTimeout(imageUnloadTimer);
+  const mb = modelGpuMB();
+  const small = state.image.lowVram === 'on' || (state.image.lowVram !== 'off' && mb > 0 && mb < SMALL_GPU_MB);
+  if (!small || !procs.img.child) return;
+  imageUnloadTimer = setTimeout(() => {
+    if (!procs.img.child || imageBusy || imageQueue.some((x) => x.status === 'queued')) return;
+    log('manager', 'Unloading the cover-art model to give the GPU back to the music model (small GPU).');
+    stop(procs.img).catch(() => {});
+  }, 60_000);
+  imageUnloadTimer.unref?.();
 }
 
 function stop(p) {
@@ -923,6 +1019,7 @@ async function ensureFfmpeg() {
 
 /** Start after making sure no stale model is sitting on the GPU. */
 async function cleanStart(p) {
+  if (p.name === 'api' || p.name === 'ui') { await refreshGpu(); await writeAceEnv().catch(() => {}); }
   if (!p.child) await freeGpu();
   if (!p.child && p.name === 'api') await ensureFfmpeg();
   start(p);
@@ -1576,7 +1673,10 @@ async function status() {
       env: { ...state.env, ACESTEP_API_KEY: state.env.ACESTEP_API_KEY ? '••••••' : '' },
       hasApiKey: Boolean(state.env.ACESTEP_API_KEY),
     },
-    gpu: await gpuInfo(),
+    gpu: await refreshGpu(),
+    modelGpuMB: modelGpuMB(),
+    planner: resolvePlanner(),
+    models: { primary: state.env.ACESTEP_CONFIG_PATH || 'acestep-v15-turbo', others: secondModels(), swap: swapSecond() },
     user: (() => { try { return os.userInfo().username; } catch { return null; } })(),
     disk: await diskFree(),
   };
@@ -1609,7 +1709,7 @@ const routes = {
     const wasRunning = Boolean(procs.api.child);
     if (wasRunning) await stop(procs.api);
     const steps = installSteps();
-    if (wasRunning) steps.push(['Restarting ACE-Step API', async () => start(procs.api, { fromJob: true })]);
+    if (wasRunning) steps.push(['Restarting ACE-Step API', async () => { await refreshGpu(); await writeAceEnv(); start(procs.api, { fromJob: true }); }]);
     return runJob('Update', steps);
   },
   'PUT /config': async (req) => {
@@ -1662,7 +1762,7 @@ const routes = {
   },
   'POST /api/stop': async () => { await stop(procs.api); return procView(procs.api); },
   'POST /api/restart': async () => { await stop(procs.api); procs.api.restarts = 0; await cleanStart(procs.api); return procView(procs.api); },
-  'POST /ui/start': async () => { start(procs.ui); return procView(procs.ui); },
+  'POST /ui/start': async () => { await refreshGpu(); await writeAceEnv(); start(procs.ui); return procView(procs.ui); },
   'POST /ui/stop': async () => { await stop(procs.ui); return procView(procs.ui); },
   'POST /image/start': async () => { await cleanStart(procs.img); return procView(procs.img); },
   'POST /image/stop': async () => { await stop(procs.img); return procView(procs.img); },

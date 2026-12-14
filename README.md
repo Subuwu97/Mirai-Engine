@@ -74,7 +74,7 @@ Use this for a Radeon RX 7000/9000 card, such as an RX 7900 XTX, on Windows. The
 | | |
 |---|---|
 | Install / Update | installs uv if needed → `git clone` (or `git pull`) → `uv sync` → writes ACE-Step's `.env` |
-| Model settings | DiT + LM model, optional second DiT, port, listen address (0.0.0.0 by default), API key, written to `.env` and passed to the process |
+| Model settings | DiT model, planner (LM: **Auto** sizes it to the GPU, or **None**), optional second DiT (**Swap** loads it on demand, or **Keep both loaded**), port, listen address (0.0.0.0 by default), API key, written to `.env` and passed to the process |
 | Run | `uv run acestep-api`, health-checked, auto-start on boot, auto-restart on crash with backoff |
 | Web UI | `uv run acestep` on port 7860 (Gradio) for LoRA training |
 | Cover art | on-demand image model (diffusers) for Mirai Music's Cover Studio, one request at a time, unloads when idle |
@@ -112,6 +112,8 @@ Mirai Music's **Cover Studio** asks the engine for artwork. The engine runs a sm
 
 - **Starts on demand** when Mirai Music requests a cover. It loads the model for the first image (the first time downloads about 7 GB from Hugging Face) and **unloads it after 10 idle minutes** (configurable).
 - **Low-VRAM mode** (automatic on cards under 14 GB, e.g. an RX 6700 XT) keeps only the active part of the model on the GPU. That's slower, but it leaves room for the music model.
+- **On cards under 14 GB** the cover-art model unloads **1 minute** after the last cover instead of waiting for the idle time, so the next song has the GPU back.
+- **If the GPU runs out of memory** while the cover-art model is loaded, the engine unloads cover art first (Mirai Music retries the song) instead of moving the music model to RAM.
 - **Default model:** `cagliostrolab/animagine-xl-4.0`, anime-focused and licensed under CreativeML Open RAIL++-M, which permits commercial use. Alternatives are SDXL 1.0 or any Hugging Face model in diffusers format.
 - **Install** adds `diffusers`, `accelerate` and `safetensors` (also re-added after an Update). The server listens on 127.0.0.1 only; Mirai Music reaches it through the engine's signed-in API (`POST /image/generate`, `GET /image/jobs/:id`).
 
@@ -144,7 +146,20 @@ Before style training, the engine unloads the cover-art model and stops leftover
 
 **Leftover processes:** if the engine was killed (RAM, crash), an old model process can survive and keep the GPU full, so even the smallest model then runs out. The engine now stops such leftovers before every start. **🧹 Free GPU memory** does it on demand, and the log names anything else using the GPU.
 
-For a **12 GB card**: `acestep-v15-turbo` (or `sft`), LM `0.6B`, no second audio model. XL needs 16 GB+ in practice. The cover-art model shares the GPU too.
+**Planner (LM) → Auto** (default since 0.9) picks the planner from the GPU the music model runs on:
+
+| GPU memory | Planner |
+|---|---|
+| under 7 GB | none (Custom mode only in Mirai Music) |
+| 7–13 GB, or AMD in float32 under 20 GB | `acestep-5Hz-lm-0.6B` |
+| 13 GB+ | `acestep-5Hz-lm-1.7B` |
+| unknown | ACE-Step's own choice |
+
+The dashboard shows what Auto picked and why. **None** turns the planner off: Mirai Music then hides Simple mode, Thinking, Auto-enhance, ✍ lyrics and 🎲 Inspire, since they all need it. An install that was saved on the old default (LM 1.7B) moves to Auto on first start; pick 1.7B again by hand to keep it.
+
+**Second audio model → Swap** (default since 0.9): instead of keeping two audio models on the GPU, ACE-Step loads the one a song asks for and unloads the other (`ACESTEP_ON_DEMAND_MODEL_LOAD`, one song at a time). Switching costs a load (seconds to a minute), so keep songs on one model when you can. **Keep both loaded** is the old behaviour, for 24 GB+ cards.
+
+For a **12 GB card**: `acestep-v15-turbo` (or `sft`), planner Auto (0.6B), second model on Swap. XL needs 16 GB+ in practice. The cover-art model shares the GPU too.
 
 ## If the engine restarts while generating (RAM) 🧯
 
@@ -213,6 +228,7 @@ Notes:
 | `ACE_DIR` | `$ENGINE_DATA/ACE-Step-1.5` | where ACE-Step is cloned |
 | `ACE_REPO` | official GitHub repo | |
 | `UV_PATH`, `GIT_PATH` | auto-detected | |
+| `ENGINE_SIMULATE_GPU_MB` | – | testing only: pretend there is one GPU with this much memory (MB), to check the Auto planner and small-card behaviour without the card |
 
 ## Security
 
