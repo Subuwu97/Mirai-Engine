@@ -14,7 +14,7 @@ import { WIN_GPU_SCRIPT, parseWindowsGpus, windowsGpuInfo } from './lib/wingpu.j
 import { fitEstimate, fitAdvice, bestSetup, describeSetup, plannerSize, defaultTakes, coverArtFits, COVER_ART_GB } from './lib/fit.js';
 import { VIDEO_MODEL, QUALITIES, clipRequest, pickTier, estimates as videoEstimates, recordTiming, shouldPauseMusic } from './lib/video.js';
 
-const VERSION = '0.12.2';
+const VERSION = '0.12.3';
 const IS_WIN = process.platform === 'win32';
 // WSL2 on Windows: the GPU appears as /dev/dxg (no /dev/kfd, no /sys/class/drm cards)
 const IS_WSL = process.platform === 'linux' && (fs.existsSync('/dev/dxg') || /microsoft/i.test((() => { try { return fs.readFileSync('/proc/version', 'utf8'); } catch { return ''; } })()));
@@ -823,6 +823,9 @@ function processEnv(p) {
   for (const [k, v] of Object.entries(state.env)) if (k.startsWith('MIRAI_') && v !== '') env[k] = v;
   Object.assign(env, aceEnv(), memoryEnv());
   env.PYTHONPATH = [PYHOOKS_DIR, env.PYTHONPATH].filter(Boolean).join(path.delimiter);
+  // Show the model's own progress lines as they happen: Python holds back print() output in a buffer
+  // when it isn't writing to a terminal, so a long load looked silent on the dashboard.
+  env.PYTHONUNBUFFERED = '1';
   if (fs.existsSync(path.join(FFMPEG_DIR, 'ffmpeg'))) env.PATH = [FFMPEG_DIR, env.PATH].filter(Boolean).join(path.delimiter);
   // torchaudio.save needs torchcodec on recent versions (missing on ROCm): fall back to soundfile (pyhooks/sitecustomize.py)
   if (p.name === 'api' || p.name === 'ui') { env.MIRAI_SAFE_AUDIO_SAVE = '1'; env.MIRAI_ACE_FIXES = '1'; }
