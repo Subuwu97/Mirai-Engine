@@ -61,6 +61,10 @@ function Stop-Engine {
     & taskkill.exe /PID $procId /T /F | Out-Null
     Say "Stopped the engine (process $procId) and its model processes." 'Green'
   }
+  # A planned stop, not a crash: without this the engine reports "stopped unexpectedly" next time
+  # and waits for Start instead of loading the model by itself.
+  $dataDir = if ($env:ENGINE_DATA) { $env:ENGINE_DATA } else { Join-Path $Root 'engine-data' }
+  Remove-Item -LiteralPath (Join-Path $dataDir 'alive.json') -Force -ErrorAction SilentlyContinue
 }
 if ($Stop) { Stop-Engine; return }
 

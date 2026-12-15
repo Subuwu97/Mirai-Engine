@@ -265,10 +265,56 @@ if os.environ.get("MIRAI_ACE_FIXES") == "1":
         cls.initialize_service = initialize_service
         print("[mirai] INT8 weights requested for the audio model (needs torchao; falls back to full weights)", flush=True)
 
+    def _lean_planner(mod):
+        # ACE-Step loads the planner (5Hz LM) with transformers' default precision, float32, and only
+        # shrinks it to bfloat16 after the full-size copy is in system RAM (1.7B: about 7 GB of RAM;
+        # then that full-size copy goes to the GPU too). On PCs with 16 GB of RAM that makes Windows
+        # swap to disk and a load takes 10+ minutes. Load it at its final precision instead, straight
+        # onto the GPU when it stays there. Any problem: fall back to ACE-Step's own loader.
+        cls = getattr(mod, "LLMHandler", None)
+        orig = getattr(cls, "_load_pytorch_model", None) if cls is not None else None
+        if orig is None:
+            return
+
+        def _load_pytorch_model(self, model_path, device):
+            try:
+                import torch
+                from transformers import AutoModelForCausalLM
+
+                kwargs = dict(trust_remote_code=True, torch_dtype=self.dtype, low_cpu_mem_usage=True)
+                on_gpu = not self.offload_to_cpu and str(device).startswith(("cuda", "xpu"))
+                if on_gpu:
+                    dev = torch.device(device)
+                    if dev.index is None and dev.type == "cuda":
+                        dev = torch.device("cuda", torch.cuda.current_device())
+                    kwargs["device_map"] = {"": dev}
+                llm = AutoModelForCausalLM.from_pretrained(model_path, **kwargs)
+                llm = llm.to(device if on_gpu else "cpu").to(self.dtype)
+                llm.eval()
+                self.llm = llm
+                self.llm_backend = "pt"
+                self.llm_initialized = True
+                where = device if on_gpu else "cpu"
+                print(f"[mirai] Planner loaded in {str(self.dtype).replace('torch.', '')} directly on {where} (low RAM)", flush=True)
+                return True, (f"\u2705 5Hz LM initialized successfully\nModel: {model_path}\nBackend: PyTorch\nDevice: {device}")
+            except Exception as exc:
+                print(f"[mirai] Low-RAM planner load failed ({exc}); using ACE-Step's own loader", flush=True)
+                self.llm = None
+                try:
+                    import gc
+                    gc.collect()
+                except Exception:
+                    pass
+                return orig(self, model_path, device)
+
+        cls._load_pytorch_model = _load_pytorch_model
+
     _POST_IMPORT = {
         "acestep.training.dataset_builder_modules.preprocess_context": _fix_context_latents,
         "fastapi.encoders": _fix_json,
     }
+    if os.environ.get("MIRAI_LEAN_LOAD", "1") != "0":
+        _POST_IMPORT["acestep.llm_inference"] = _lean_planner
     if os.environ.get("MIRAI_INT8") == "on":
         _POST_IMPORT["acestep.core.generation.handler.init_service_orchestrator"] = _int8_weights
 

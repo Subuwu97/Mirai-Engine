@@ -222,6 +222,8 @@ Don't use `MemoryMax=infinity`: the engine can then take all of the server's RAM
 
 Check what happened last time: `journalctl -u hexaris-node-mirai-engine -n 80` and `sudo dmesg -T | grep -i -E "oom|killed process"`.
 
+**Low-RAM planner load** (on by default since 0.12.2, `MIRAI_LEAN_LOAD=0` turns it off): ACE-Step loads the planner (LM) at full float32 size in system RAM before shrinking it, about 7 GB for the 1.7B planner. The engine's Python hook loads it at its final precision straight onto the GPU instead, which keeps loads from swapping to disk on 16 GB PCs.
+
 How much RAM the model needs: about 8–10 GB with turbo + LM 0.6B, and more with **Save memory** (models wait in RAM) or bigger LMs. With 16 GB total, use GPU memory **Auto**, LM 0.6B, and keep the cover-art model unloaded. Adding swap (8–16 GB) also prevents hard kills.
 
 ## "Finished but returned no audio" 🎧
