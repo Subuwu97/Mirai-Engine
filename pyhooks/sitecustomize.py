@@ -265,9 +265,48 @@ if os.environ.get("MIRAI_ACE_FIXES") == "1":
         cls.initialize_service = initialize_service
         print("[mirai] INT8 weights requested for the audio model (needs torchao; falls back to full weights)", flush=True)
 
+    def _fix_planner_load(mod):
+        """Load the planner (5Hz LM) straight in its working precision.
+
+        ACE-Step loads it in float32 first and only then converts it, so for a moment it needs twice the
+        memory: about 16 GB of RAM for the 4B planner, then the same again on the GPU before the
+        conversion. On Windows that spills into shared memory or the page file, and the model start
+        crawls. Loading in the target precision skips the float32 copy entirely.
+        """
+        handler = getattr(mod, "LLMHandler", None)
+        orig = getattr(handler, "_load_pytorch_model", None)
+        if orig is None or getattr(orig, "_mirai", False):
+            return
+
+        def _load_pytorch_model(self, model_path, device):
+            dtype = getattr(self, "dtype", None)
+            if dtype is None:
+                return orig(self, model_path, device)
+            try:
+                import time
+                from transformers import AutoModelForCausalLM
+
+                start = time.time()
+                llm = AutoModelForCausalLM.from_pretrained(
+                    model_path, trust_remote_code=True, torch_dtype=dtype, low_cpu_mem_usage=True)
+                target = "cpu" if getattr(self, "offload_to_cpu", False) else device
+                self.llm = llm.to(target).to(dtype)
+                self.llm.eval()
+                self.llm_backend = "pt"
+                self.llm_initialized = True
+                print(f"[mirai] Planner weights loaded in {dtype} on {target} in {time.time() - start:.1f} s", flush=True)
+                return True, f"✅ 5Hz LM initialized successfully\nModel: {model_path}\nBackend: PyTorch\nDevice: {target}"
+            except Exception as exc:  # fall back to ACE-Step's own loader
+                print(f"[mirai] Direct planner load failed ({exc}); using ACE-Step's loader", flush=True)
+                return orig(self, model_path, device)
+
+        _load_pytorch_model._mirai = True
+        handler._load_pytorch_model = _load_pytorch_model
+
     _POST_IMPORT = {
         "acestep.training.dataset_builder_modules.preprocess_context": _fix_context_latents,
         "fastapi.encoders": _fix_json,
+        "acestep.llm_inference": _fix_planner_load,
     }
     if os.environ.get("MIRAI_INT8") == "on":
         _POST_IMPORT["acestep.core.generation.handler.init_service_orchestrator"] = _int8_weights
