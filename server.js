@@ -11,10 +11,10 @@ import { randomBytes, timingSafeEqual, scryptSync, createHash } from 'node:crypt
 import { fileURLToPath } from 'node:url';
 import { parseWindowsRocmWheels } from './lib/winrocm.js';
 import { WIN_GPU_SCRIPT, parseWindowsGpus, windowsGpuInfo } from './lib/wingpu.js';
-import { fitEstimate, fitAdvice } from './lib/fit.js';
+import { fitEstimate, fitAdvice, bestSetup, describeSetup, plannerSize, defaultTakes } from './lib/fit.js';
 import { VIDEO_MODEL, QUALITIES, clipRequest, pickTier, estimates as videoEstimates, recordTiming, shouldPauseMusic } from './lib/video.js';
 
-const VERSION = '0.11.2';
+const VERSION = '0.12.0';
 const IS_WIN = process.platform === 'win32';
 // WSL2 on Windows: the GPU appears as /dev/dxg (no /dev/kfd, no /sys/class/drm cards)
 const IS_WSL = process.platform === 'linux' && (fs.existsSync('/dev/dxg') || /microsoft/i.test((() => { try { return fs.readFileSync('/proc/version', 'utf8'); } catch { return ''; } })()));
@@ -32,14 +32,14 @@ fs.mkdirSync(DATA, { recursive: true });
 // Persistent state
 // ---------------------------------------------------------------------------
 const DEFAULT_ENV = {
-  ACESTEP_CONFIG_PATH: 'acestep-v15-turbo',
+  ACESTEP_CONFIG_PATH: 'auto',   // auto (the best-sounding model that fits the GPU) | a model name
   ACESTEP_LM_MODEL_PATH: 'auto', // auto (sized to the GPU) | none (no planner) | a model name
   ACESTEP_API_HOST: '0.0.0.0',
   ACESTEP_API_PORT: '8001',
   ACESTEP_API_KEY: '',
   MIRAI_MEMORY: 'auto', // auto | save | off (translated to ACE-Step offload flags)
   MIRAI_VAE: 'auto',     // where audio is decoded: auto (GPU, CPU after a silent result) | gpu | cpu
-  MIRAI_ROCM_DTYPE: 'float32', // AMD only: float32 (safest) | float16 (half the memory) | bfloat16 (half the memory, float32's range; opt-in, untested)
+  MIRAI_ROCM_DTYPE: 'auto', // AMD only: auto (float32 when the best setup fits in it, else bfloat16) | float32 (safest) | float16 | bfloat16 (half the memory)
   MIRAI_INT8: 'off',     // on: INT8 weights for the audio model (torchao), about half its GPU memory. Opt-in, untested on AMD
   MIRAI_TRAIN_DTYPE: 'bfloat16', // AMD only: precision while training a style (float16 overflows → NaN)
   MIRAI_ATTN: 'auto',    // attention kernels: auto (fast, safe after a bad song / failed GPU test) | fast | safe
@@ -61,8 +61,20 @@ function loadState() {
   // without a key get one; Mirai Music picks it up when it connects (GET /ace-key, or /auth/token).
   // A key set by hand is kept, and clearing it later in Model settings sticks.
   if ((s.envRev || 0) < 3 && !s.env?.ACESTEP_API_KEY) s.env = { ...(s.env || {}), ACESTEP_API_KEY: newAceKey() };
+  // 0.12.0: the audio model, planner and AMD precision follow the GPU ("Best for this GPU"). Installs
+  // from before move to it once; what they had is kept in autoFrom so the dashboard can show it.
+  // Anything picked by hand afterwards sticks.
+  let autoFrom = s.autoFrom || null;
+  if ((s.envRev || 0) < 4 && s.env) {
+    const keys = ['ACESTEP_CONFIG_PATH', 'ACESTEP_LM_MODEL_PATH', 'MIRAI_ROCM_DTYPE'];
+    const before = Object.fromEntries(keys.filter((k) => s.env[k] && s.env[k] !== 'auto').map((k) => [k, s.env[k]]));
+    if (Object.keys(before).length) autoFrom = { at: Date.now(), env: before };
+    for (const k of keys) s.env[k] = 'auto';
+  }
   return {
-    envRev: 3,
+    envRev: 4,
+    autoFrom,
+    bf16BadAuto: Boolean(s.bf16BadAuto), // a song came out broken while Auto ran AMD in bfloat16: Auto sticks to float32
     token: process.env.ENGINE_TOKEN || s.token || randomBytes(18).toString('base64url'),
     autoStart: s.autoStart ?? true,
     autoRestart: s.autoRestart ?? true,
@@ -583,44 +595,89 @@ function modelGpuMB() {
   return Number(card?.memTotalMB) || 0;
 }
 const LM_MODELS = ['acestep-5Hz-lm-0.6B', 'acestep-5Hz-lm-1.7B', 'acestep-5Hz-lm-4B'];
+const isAmd = () => state.installedBackend === 'amd';
+const DTYPES = ['float32', 'float16', 'bfloat16'];
+
 /**
- * The planner (5Hz LM) to run. Auto follows ACE-Step's own GPU table: none on cards under 7 GB,
- * 0.6B up to 13 GB, 1.7B above. On AMD in float32 the audio model takes twice the memory, so
- * 1.7B waits for 20 GB there.
+ * "Best for this GPU": the best-sounding setup that fits the card (lib/fit.js bestSetup), with
+ * whatever was picked by hand kept as it is. null when the GPU size is unknown.
+ * `env` lets the dashboard preview settings before they're saved.
+ */
+function autoPlan(env = state.env) {
+  const mb = modelGpuMB();
+  if (!mb) return null;
+  const amd = isAmd();
+  const fixed = {};
+  if (env.ACESTEP_CONFIG_PATH && env.ACESTEP_CONFIG_PATH !== 'auto') fixed.audioModel = env.ACESTEP_CONFIG_PATH;
+  const lm = env.ACESTEP_LM_MODEL_PATH || 'auto';
+  if (lm === 'none') fixed.planner = 'none';
+  else if (lm !== 'auto') fixed.planner = plannerSize(lm) || '1.7B'; // an unknown planner name: size it like 1.7B
+  if (amd && DTYPES.includes(env.MIRAI_ROCM_DTYPE)) fixed.dtype = env.MIRAI_ROCM_DTYPE;
+  const mode = env.MIRAI_MEMORY || 'auto';
+  if (['save', 'cpu-planner'].includes(mode) || (mode === 'auto' && (state.memLevel || 0) >= 1)) fixed.offload = true;
+  if (mode === 'off') fixed.offload = false;
+  if (env.MIRAI_INT8 === 'on') fixed.int8 = true;
+  const second = ['ACESTEP_CONFIG_PATH2', 'ACESTEP_CONFIG_PATH3'].map((k) => env[k]).filter(Boolean);
+  if (second.length && (env.MIRAI_SECOND_MODEL || 'swap') === 'keep') fixed.keptModels = second;
+  const plan = bestSetup({ gpuMB: mb, amd, windows: IS_WIN, allowBf16: !state.bf16BadAuto, fixed });
+  return {
+    ...plan,
+    auto: {
+      audioModel: !fixed.audioModel, planner: lm === 'auto', dtype: amd && !fixed.dtype, memory: mode === 'auto',
+    },
+    text: describeSetup(plan, { amd }),
+  };
+}
+/** The audio model the API starts with (Auto resolved). */
+function primaryModel() {
+  const set = state.env.ACESTEP_CONFIG_PATH || 'auto';
+  if (set !== 'auto') return set;
+  return autoPlan()?.audioModel || 'acestep-v15-turbo'; // GPU size unknown: ACE-Step's own default
+}
+/** AMD precision for songs (Auto resolved). */
+function songDtype() {
+  const set = state.env.MIRAI_ROCM_DTYPE || 'auto';
+  if (DTYPES.includes(set)) return set;
+  return autoPlan()?.dtype || 'float32';
+}
+
+/**
+ * The planner (5Hz LM) to run. Auto follows the best-for-this-GPU plan; with the GPU size unknown,
+ * ACE-Step picks by itself.
  */
 function resolvePlanner() {
   const setting = state.env.ACESTEP_LM_MODEL_PATH || 'auto';
   if (setting === 'none') return { setting, model: null, off: true, why: 'turned off in Model settings' };
   if (setting !== 'auto') return { setting, model: setting, off: false, why: 'picked in Model settings' };
-  const mb = modelGpuMB();
-  if (!mb) return { setting, model: null, off: false, why: 'GPU size unknown, so ACE-Step picks by itself' };
-  const gb = mb / 1024;
-  const amdFp32 = state.installedBackend === 'amd' && (state.env.MIRAI_ROCM_DTYPE || 'float32') === 'float32';
-  if (gb < 7) return { setting, model: null, off: true, why: `${gb.toFixed(0)} GB GPU: too small for a planner next to the audio model` };
-  if (gb < 13 || (amdFp32 && gb < 20)) return { setting, model: 'acestep-5Hz-lm-0.6B', off: false, why: `${gb.toFixed(0)} GB GPU` };
-  // The XL audio model in float32 takes about 18 GB by itself: only the small planner fits next to it on 24 GB.
-  if (amdFp32 && gb < 28 && /xl/i.test(state.env.ACESTEP_CONFIG_PATH || '')) return { setting, model: 'acestep-5Hz-lm-0.6B', off: false, why: `${gb.toFixed(0)} GB GPU, XL model in float32` };
-  return { setting, model: 'acestep-5Hz-lm-1.7B', off: false, why: `${gb.toFixed(0)} GB GPU` };
+  const plan = autoPlan();
+  if (!plan) return { setting, model: null, off: false, why: 'GPU size unknown, so ACE-Step picks by itself' };
+  const gb = `${Math.round(modelGpuMB() / 1024)} GB GPU`;
+  if (!plan.plannerModel) return { setting, model: null, off: true, why: `${gb}: no room for a planner next to the audio model` };
+  return { setting, model: plan.plannerModel, off: false, why: `${gb}, next to ${plan.audioModel.replace('acestep-v15-', '')}` };
 }
 /** Does the configured setup fit the GPU? (rough, see lib/fit.js) */
 function currentFit() {
   const mode = state.env.MIRAI_MEMORY || 'auto';
-  const amd = state.installedBackend === 'amd';
-  const dtype = amd ? (['float16', 'bfloat16'].includes(state.env.MIRAI_ROCM_DTYPE) ? state.env.MIRAI_ROCM_DTYPE : 'float32') : 'bfloat16';
+  const amd = isAmd();
+  const plan = autoPlan();
   const mem = memoryEnv();
   return fitEstimate({
-    audioModel: state.env.ACESTEP_CONFIG_PATH || 'acestep-v15-turbo',
+    audioModel: primaryModel(),
     keptModels: swapSecond() ? [] : secondModels(),
     planner: trainingMode ? null : resolvePlanner().model,
-    dtype: trainingMode && amd ? (state.env.MIRAI_TRAIN_DTYPE || 'bfloat16') : dtype,
+    dtype: !amd ? 'bfloat16' : trainingMode ? (state.env.MIRAI_TRAIN_DTYPE || 'bfloat16') : songDtype(),
     int8: !trainingMode && state.env.MIRAI_INT8 === 'on',
     offload: mem.ACESTEP_OFFLOAD_TO_CPU === 'true' || ['save', 'cpu-planner'].includes(mode),
+    takes: trainingMode ? 1 : plan?.takes || defaultTakes(modelGpuMB()),
+    windows: IS_WIN,
     gpuMB: modelGpuMB(),
   });
 }
 function fitTips(fit) {
-  const amd = state.installedBackend === 'amd';
-  return fitAdvice(fit, { amd, dtype: amd ? (state.env.MIRAI_ROCM_DTYPE || 'float32') : 'bfloat16', planner: resolvePlanner().model, kept: swapSecond() ? [] : secondModels() });
+  const amd = isAmd();
+  const e = state.env;
+  const allAuto = (e.ACESTEP_CONFIG_PATH || 'auto') === 'auto' && (e.ACESTEP_LM_MODEL_PATH || 'auto') === 'auto' && (!amd || (e.MIRAI_ROCM_DTYPE || 'auto') === 'auto');
+  return fitAdvice(fit, { amd, dtype: amd ? songDtype() : 'bfloat16', planner: resolvePlanner().model, kept: swapSecond() ? [] : secondModels(), auto: allAuto });
 }
 /** Second (and third) audio model: swap = loaded only when a song asks for it, keep = always loaded. */
 const secondModels = () => ['ACESTEP_CONFIG_PATH2', 'ACESTEP_CONFIG_PATH3'].map((k) => state.env[k]).filter(Boolean);
@@ -630,6 +687,7 @@ const swapSecond = () => secondModels().length > 0 && (state.env.MIRAI_SECOND_MO
 function aceEnv() {
   const out = {};
   for (const [k, v] of Object.entries(state.env)) if (!k.startsWith('MIRAI_') && v !== '') out[k] = v;
+  out.ACESTEP_CONFIG_PATH = primaryModel();
   const planner = resolvePlanner();
   delete out.ACESTEP_LM_MODEL_PATH;
   if (planner.off) out.ACESTEP_INIT_LLM = 'false';
@@ -693,7 +751,7 @@ function memoryEnv() {
     return env;
   }
   const mode = state.env.MIRAI_MEMORY || 'auto';
-  if (mode === 'auto') Object.assign(env, MEM_LEVELS[Math.min(state.memLevel || 0, 1)].env);
+  if (mode === 'auto') Object.assign(env, MEM_LEVELS[Math.min(Math.max(state.memLevel || 0, autoPlan()?.offload ? 1 : 0), 1)].env);
   if (mode === 'cpu-planner') Object.assign(env, MEM_LEVELS[2].env);
   if (mode === 'cpu') Object.assign(env, MEM_LEVELS[3].env);
   if (mode === 'save') Object.assign(env, MEM_LEVELS[1].env);
@@ -702,7 +760,7 @@ function memoryEnv() {
   if (vae === 'cpu' || (vae === 'auto' && state.vaeCpuAuto)) env.ACESTEP_VAE_ON_CPU = '1';
   if (vae === 'gpu') env.ACESTEP_VAE_ON_CPU = '0';
   if (state.installedBackend === 'amd') {
-    env.ACESTEP_ROCM_DTYPE = ['float16', 'bfloat16'].includes(state.env.MIRAI_ROCM_DTYPE) ? state.env.MIRAI_ROCM_DTYPE : 'float32';
+    env.ACESTEP_ROCM_DTYPE = songDtype();
     env.ACESTEP_USE_FLASH_ATTENTION = 'false'; // the flash-attn package isn't reliable on consumer Radeon cards
   }
   // Attention: "safe" turns off PyTorch's fused kernels (garbage/static on some ROCm GPUs) via pyhooks/sitecustomize.py
@@ -1303,10 +1361,21 @@ async function handleBadAudio(kind) {
   };
   const tryVae = () => { if (!vaeAuto || state.vaeCpuAuto) return false; state.vaeCpuAuto = true; saveState(); steps.push('audio decoding on the CPU'); return true; };
   const tryFloat32 = () => {
-    if (state.installedBackend !== 'amd' || !['float16', 'bfloat16'].includes(state.env.MIRAI_ROCM_DTYPE)) return false;
+    if (!isAmd()) return false;
+    if ((state.env.MIRAI_ROCM_DTYPE || 'auto') === 'auto') {
+      // Auto ran in bfloat16 (untested for songs on AMD): stay in float32 from now on and re-plan around it.
+      if (songDtype() !== 'bfloat16' || state.bf16BadAuto) return false;
+      state.bf16BadAuto = true; saveState();
+      steps.push(`float32 precision (Auto now picks ${autoPlan()?.text || 'a float32 setup'})`);
+      return true;
+    }
+    if (!['float16', 'bfloat16'].includes(state.env.MIRAI_ROCM_DTYPE)) return false;
     state.env.MIRAI_ROCM_DTYPE = 'float32'; saveState(); steps.push('float32 precision'); return true;
   };
-  const order = kind === 'static' ? [tryAttention, tryFloat32, tryVae] : [tryVae, tryFloat32, tryAttention];
+  // Auto's bfloat16 on AMD is the newest and least tested piece, so it's undone first.
+  const autoBf16 = isAmd() && (state.env.MIRAI_ROCM_DTYPE || 'auto') === 'auto' && songDtype() === 'bfloat16';
+  const order = autoBf16 ? [tryFloat32, ...(kind === 'static' ? [tryAttention, tryVae] : [tryVae, tryAttention])]
+    : kind === 'static' ? [tryAttention, tryFloat32, tryVae] : [tryVae, tryFloat32, tryAttention];
   for (const step of order) if (await step()) break;
   if (!steps.length) {
     log('manager', `⚠ Mirai Music reported a ${kind} song, and every automatic fix is already on. Run 🩺 Test GPU and check its result. Usually the ROCm PyTorch build doesn't match this GPU or driver: try Reinstall for AMD with another ROCm index (e.g. rocm6.3), or GPU memory “CPU only”.`);
@@ -1348,6 +1417,13 @@ async function ensureFfmpeg() {
 async function cleanStart(p) {
   if (p.name === 'api' || p.name === 'ui') { await refreshGpu(); await writeAceEnv().catch(() => {}); }
   if (p.name === 'api') {
+    const plan = autoPlan();
+    if (plan && !trainingMode && Object.values(plan.auto).some(Boolean)) {
+      log('manager', `Best for this GPU: ${plan.text}.` +
+        (plan.auto.dtype && plan.dtype === 'bfloat16' ? ' AMD precision bfloat16 lets the best setup fit (in float32 it would not); if a song comes out silent or as static, the engine goes back to float32 by itself.' : '') +
+        (state.autoFrom && !state.autoFrom.logged ? ` Before, Model settings had ${Object.values(state.autoFrom.env).join(', ')}; pick any of them by hand to use it again.` : ''));
+      if (state.autoFrom && !state.autoFrom.logged) { state.autoFrom.logged = true; saveState(); }
+    }
     const fit = currentFit();
     if (!fit.fits) {
       log('manager', `⚠ This model setup needs about ${fit.needGB} GB of GPU memory (${fit.parts.map((x) => `${x.what} ${x.gb} GB`).join(', ')}), but the GPU has ${fit.haveGB} GB. ` +
@@ -1788,7 +1864,7 @@ async function runTraining(j) {
       log('manager', `Style “${j.name}”: loading the music model first (ACE-Step loads it on first use)…`);
       const loadFrom = Date.now();
       const tick = setInterval(() => set({ stage: `Loading the music model (${Math.round((Date.now() - loadFrom) / 60_000)} min so far)` }), 60_000);
-      try { await aceApi('POST', '/v1/init', { model: state.env.ACESTEP_CONFIG_PATH || undefined, init_llm: false }, TRAIN_WAIT.init); }
+      try { await aceApi('POST', '/v1/init', { model: primaryModel(), init_llm: false }, TRAIN_WAIT.init); }
       finally { clearInterval(tick); }
       log('manager', `Style “${j.name}”: music model loaded in ${((Date.now() - loadFrom) / 60_000).toFixed(1)} min`);
     }
@@ -2118,7 +2194,15 @@ async function status() {
     modelGpuMB: modelGpuMB(),
     planner: resolvePlanner(),
     fit: (() => { const f = currentFit(); return { ...f, tips: fitTips(f) }; })(),
-    models: { primary: state.env.ACESTEP_CONFIG_PATH || 'acestep-v15-turbo', others: secondModels(), swap: swapSecond() },
+    models: { primary: primaryModel(), others: secondModels(), swap: swapSecond() },
+    // "Best for this GPU": what Auto picks, which settings follow it, and the defaults Mirai Music should use
+    best: (() => {
+      const plan = autoPlan();
+      if (!plan) return null;
+      const v = videoStatus();
+      const clip = ['best', 'standard', 'fast'].find((q) => v.qualities?.[q]?.fits !== false) || 'fast';
+      return { ...plan, songQuality: primaryModel() === 'acestep-v15-xl-sft' ? 'final' : 'fast', clipQuality: clip, autoFrom: state.autoFrom, bf16BadAuto: state.bf16BadAuto };
+    })(),
     user: (() => { try { return os.userInfo().username; } catch { return null; } })(),
     disk: await diskFree(),
   };
@@ -2202,6 +2286,27 @@ const routes = {
     log('manager', 'Settings saved');
     return { ok: true, restartNeeded: Boolean(procs.api.child) };
   },
+  // What "Best for this GPU" would pick with these (unsaved) Model settings, for the dashboard.
+  'POST /config/preview': async (req) => {
+    const body = await readJson(req).catch(() => ({}));
+    const env = { ...state.env };
+    for (const k of EDITABLE_ENV) if (body.env?.[k] !== undefined && k !== 'ACESTEP_API_KEY') env[k] = String(body.env[k]).trim();
+    const plan = autoPlan(env);
+    if (!plan) return { plan: null };
+    const amd = isAmd();
+    const pick = (k, auto) => (env[k] && env[k] !== 'auto' ? env[k] : auto);
+    const lm = env.ACESTEP_LM_MODEL_PATH || 'auto';
+    const second = ['ACESTEP_CONFIG_PATH2', 'ACESTEP_CONFIG_PATH3'].map((k) => env[k]).filter(Boolean);
+    const fit = fitEstimate({
+      audioModel: pick('ACESTEP_CONFIG_PATH', plan.audioModel),
+      keptModels: second.length && (env.MIRAI_SECOND_MODEL || 'swap') === 'keep' ? second : [],
+      planner: lm === 'none' ? null : lm === 'auto' ? plan.plannerModel : lm,
+      dtype: amd ? (DTYPES.includes(env.MIRAI_ROCM_DTYPE) ? env.MIRAI_ROCM_DTYPE : plan.dtype) : 'bfloat16',
+      int8: env.MIRAI_INT8 === 'on', offload: plan.offload || ['save', 'cpu-planner'].includes(env.MIRAI_MEMORY),
+      takes: plan.takes, windows: IS_WIN, gpuMB: modelGpuMB(),
+    });
+    return { plan, fit };
+  },
   'POST /api/start': async () => { await cleanStart(procs.api); return procView(procs.api); },
   'POST /report/silent-audio': async (req) => {
     const body = await readJson(req).catch(() => ({}));
@@ -2212,7 +2317,7 @@ const routes = {
     if (r.applied && procs.api.child) setTimeout(async () => { try { await stop(procs.api); procs.api.restarts = 0; await cleanStart(procs.api); } catch (e) { log('manager', e.message); } }, 300);
     return r;
   },
-  'POST /gpu/reset-level': async () => { state.memLevel = 0; state.vaeCpuAuto = false; state.attnSafeAuto = false; saveState(); log('manager', 'Memory mode reset: the model will try the GPU first again'); return { ok: true }; },
+  'POST /gpu/reset-level': async () => { state.memLevel = 0; state.vaeCpuAuto = false; state.attnSafeAuto = false; state.bf16BadAuto = false; saveState(); log('manager', 'Memory mode reset: the model will try the GPU first again'); return { ok: true }; },
   'POST /gpu/free': async () => {
     // Free everything: our own model + cover-art processes and any leftovers.
     await Promise.all([stop(procs.api), stop(procs.img), stop(procs.vid), stop(procs.ui)]);

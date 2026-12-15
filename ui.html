@@ -207,6 +207,7 @@
           <label class="f amd-only"><span>ROCm PyTorch index (Linux)</span><input name="rocm_torchIndex" placeholder="auto (newest that works: rocm7.1 → 6.3)" /></label>
           <label class="f"><span>Audio model (DiT)</span>
             <select name="ACESTEP_CONFIG_PATH">
+              <option value="auto">Auto · best that fits this GPU (recommended)</option>
               <option value="acestep-v15-turbo">acestep-v15-turbo · fastest · small GPUs</option>
               <option value="acestep-v15-sft">acestep-v15-sft · better quality</option>
               <option value="acestep-v15-base">acestep-v15-base · for fine-tuning</option>
@@ -217,7 +218,7 @@
           </label>
           <label class="f"><span>Planner / lyrics model (LM)</span>
             <select name="ACESTEP_LM_MODEL_PATH">
-              <option value="auto">Auto · sized to this GPU (recommended)</option>
+              <option value="auto">Auto · best that fits this GPU (recommended)</option>
               <option value="none">None · no planner, frees its memory (no Simple mode, Thinking, ✍ or 🎲)</option>
               <option value="acestep-5Hz-lm-0.6B">0.6B · lightest</option>
               <option value="acestep-5Hz-lm-1.7B">1.7B · balanced</option>
@@ -238,6 +239,10 @@
             </select>
           </label>
           <div id="plannerNote" class="small muted"></div>
+          <div class="f" style="grid-column:1/-1"><div class="row" style="gap:8px;align-items:center;flex-wrap:wrap">
+            <button type="button" class="btn" id="bestBtn" title="Set the audio model, planner, AMD precision and GPU memory to Auto, so they follow this GPU">✨ Best for this GPU</button>
+            <span id="bestLine" class="small muted"></span>
+          </div></div>
           <label class="f"><span>GPU memory</span>
             <select name="MIRAI_MEMORY">
               <option value="auto">Auto · uses system RAM if the GPU runs out (recommended)</option>
@@ -270,6 +275,7 @@
           </label>
           <label class="f amd-only"><span>AMD precision</span>
             <select name="MIRAI_ROCM_DTYPE">
+              <option value="auto">Auto · float32 when the best setup fits in it, else bfloat16 (back to float32 by itself after a broken song)</option>
               <option value="float32">float32 · safest, uses 2× memory</option>
               <option value="float16">float16 · half the memory (try if it runs out)</option>
               <option value="bfloat16">bfloat16 · half the memory, fewer glitches than float16 (RX 7000 series, experimental)</option>
@@ -570,7 +576,7 @@
     // Ran out of GPU memory recently?
     const oomRecent = st.oomAt && Date.now() - st.oomAt < 30 * 60_000;
     show($('oomBox'), oomRecent && (st.config.env.MIRAI_MEMORY || 'auto') !== 'auto');
-    if (oomRecent) $('oomBox').innerHTML = '⚠ <b>The GPU ran out of memory.</b> The models you picked don\'t fit together. Under Model settings: pick <b>acestep-v15-turbo</b>, LM <b>0.6B</b>, <b>no second audio model</b>, and GPU memory <b>Save memory</b>. Then restart the model.' + (st.img && st.img.loaded ? ' The cover-art model is loaded on this GPU too, so stop it while making songs.' : '');
+    if (oomRecent) $('oomBox').innerHTML = '⚠ <b>The GPU ran out of memory.</b> The models you picked don\'t fit together. Under Model settings, click <b>✨ Best for this GPU</b> (or pick <b>acestep-v15-turbo</b>, LM <b>0.6B</b>, <b>no second audio model</b> and GPU memory <b>Save memory</b>). Then restart the model.' + (st.img && st.img.loaded ? ' The cover-art model is loaded on this GPU too, so stop it while making songs.' : '');
 
     // Auto memory level (stepped down after GPU out-of-memory)
     const lv = st.memLevel || {};
@@ -664,7 +670,7 @@
 
     // API
     setPill($('apiPill'), api.status, LABEL[api.status] || api.status);
-    $('apiModel').textContent = env.ACESTEP_CONFIG_PATH || '—';
+    $('apiModel').textContent = ((st.models && st.models.primary) || env.ACESTEP_CONFIG_PATH || '—') + ((env.ACESTEP_CONFIG_PATH || 'auto') === 'auto' ? ' (Auto)' : '');
     const pl = st.planner || {};
     const plText = pl.off ? 'no planner' : pl.model ? pl.model.replace('acestep-5Hz-lm-', 'LM ') : 'LM picked by ACE-Step';
     $('plannerNote').textContent = 'Planner now: ' + plText + (pl.setting === 'auto' && pl.why ? ' (' + pl.why + ')' : '') +
@@ -872,32 +878,33 @@
 
   // ---------- boot ----------
   boot();
-  // Rough VRAM needed by the chosen models (GB, bf16 weights + working room), from ACE-Step's own tables.
-  const DIT_GB = (m) => !m ? 0 : /xl/.test(m) ? 9.5 : 4.8;
-  const LM_GB = { 'acestep-5Hz-lm-0.6B': 1.4, 'acestep-5Hz-lm-1.7B': 3.6, 'acestep-5Hz-lm-4B': 8.5 };
-  function checkFit() {
-    const f = $('cfgForm'); if (!f || !st || !st.gpu || !st.gpu.gpus || !st.gpu.gpus.length) return;
-    const g = st.gpu.gpus.filter((x) => !x.integrated)[0] || st.gpu.gpus[0];
-    const vram = (g.memTotalMB || 0) / 1024; if (!vram) return;
-    const mode = f.MIRAI_MEMORY.value;
-    // On AMD, ACE-Step runs the audio model in float32 unless told otherwise: twice the memory.
-    const amd = st.config.installedBackend === 'amd' || (st.gpu && st.gpu.vendor === 'amd');
-    const fp32 = Boolean(amd && f.MIRAI_ROCM_DTYPE && f.MIRAI_ROCM_DTYPE.value === 'float32');
-    const k = (fp32 ? 1.9 : 1) * (f.MIRAI_INT8 && f.MIRAI_INT8.value === 'on' ? 0.55 : 1);
-    const lmSel = f.ACESTEP_LM_MODEL_PATH.value;
-    // Auto: the engine picks the same way as on the server (see resolvePlanner).
-    const lmName = lmSel === 'none' ? '' : lmSel !== 'auto' ? lmSel : vram < 7 ? '' : (vram < 13 || (fp32 && vram < 20)) ? 'acestep-5Hz-lm-0.6B' : 'acestep-5Hz-lm-1.7B';
-    const second = f.MIRAI_SECOND_MODEL && f.MIRAI_SECOND_MODEL.value === 'swap' ? '' : f.ACESTEP_CONFIG_PATH2.value;
-    const parts = [DIT_GB(f.ACESTEP_CONFIG_PATH.value) * k, LM_GB[lmName] || 0, DIT_GB(second) * k];
-    // With offloading, only the biggest piece has to sit on the GPU at once.
-    const need = mode === 'save' ? Math.max(...parts) + 1.5 : mode === 'auto' && vram < 20 ? Math.max(parts[0] + parts[2], parts[1]) + parts[0] * 0.3 + 1 : parts.reduce((a, b) => a + b, 0) + 1.5;
-    const tight = need > vram * 0.92;
+  // What "Best for this GPU" picks for the settings in the form (the engine works it out, see lib/fit.js),
+  // and a warning when the form's setup is bigger than the card.
+  let fitSig = '', fitBusy = false;
+  async function checkFit(force) {
+    const f = $('cfgForm'); if (!f || !st || fitBusy) return;
+    const env = {};
+    for (const el of f.elements) if (el.name && /^(ACESTEP_|MIRAI_)/.test(el.name) && el.name !== 'ACESTEP_API_KEY') env[el.name] = el.value;
+    const sig = JSON.stringify(env);
+    if (!force && sig === fitSig) return;
+    fitSig = sig; fitBusy = true;
+    let r = null;
+    try { r = await call('POST', '/config/preview', { env }); } catch { /* engine busy: try on the next change */ fitSig = ''; }
+    fitBusy = false;
+    const plan = r && r.plan, fit = r && r.fit;
+    $('bestLine').innerHTML = plan ? 'Auto picks: <b>' + esc(plan.text) + '</b>' + (plan.fitsCard ? '' : ' · tight even so, parts move to system RAM') : 'The engine can\'t read this GPU\'s memory, so ACE-Step picks by itself.';
+    const tight = fit && !fit.fits;
     show($('fitNote'), tight);
-    if (tight) $('fitNote').innerHTML = '⚠ These models need about <b>' + need.toFixed(1) + ' GB</b>, but your GPU has <b>' + vram.toFixed(1) + ' GB</b>, so it will probably run out of memory (on Windows it borrows system RAM instead, and loading can take 20 minutes or more). ' +
-      (vram <= 13 ? 'For a ' + Math.round(vram) + ' GB card: <b>acestep-v15-turbo</b>, planner <b>Auto</b> (or <b>None</b>), second model on <b>Swap</b>, GPU memory <b>Auto</b>' + (fp32 ? ', and AMD precision <b>float16</b> to halve the audio model\'s memory' : '') + '.' : (fp32 ? 'Set AMD precision to <b>bfloat16</b> (half the audio model\'s memory), pick' : 'Pick') + ' a smaller LM, drop the second model, or use Save memory.');
+    if (tight) $('fitNote').innerHTML = '⚠ This setup needs about <b>' + fit.needGB + ' GB</b>, but your GPU has <b>' + fit.haveGB + ' GB</b> (about ' + fit.limitGB + ' GB usable), so it will probably run out of memory (on Windows it borrows system RAM instead, and loading can take 20 minutes or more). Click <b>✨ Best for this GPU</b> to let the engine pick a setup that fits.';
   }
+  $('bestBtn').onclick = () => {
+    const f = $('cfgForm');
+    for (const k of ['ACESTEP_CONFIG_PATH', 'ACESTEP_LM_MODEL_PATH', 'MIRAI_ROCM_DTYPE', 'MIRAI_MEMORY']) if (f.elements[k]) f.elements[k].value = 'auto';
+    f.dispatchEvent(new Event('input')); checkFit(true);
+    toast('Set to Auto. Save, then restart the model to use it.');
+  };
   document.addEventListener('change', (e) => { if (e.target.form && e.target.form.id === 'cfgForm') checkFit(); });
-  setInterval(checkFit, 3000);
+  setInterval(() => checkFit(), 5000);
 
 })();
 </script>

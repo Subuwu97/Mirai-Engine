@@ -11,7 +11,7 @@ test('a new install gets a key, and Mirai Music can fetch it with the engine tok
   assert.match(r.body.key, /^mirai-[\w-]{20,}$/);
   assert.equal(r.body.port, '8001');
   assert.equal(e.state().env.ACESTEP_API_KEY, r.body.key);
-  assert.equal(e.state().envRev, 3);
+  assert.equal(e.state().envRev, 4);
 
   // Without the token: refused.
   assert.equal((await e.call('GET', '/ace-key', undefined, { token: 'wrong' })).status, 401);
