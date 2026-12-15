@@ -4,6 +4,77 @@
 # correct implementation. Slower and uses a little more memory, but right.
 import os
 
+# ---------------------------------------------------------------------------
+# PyTorch builds without torch.distributed (AMD's native Windows ROCm wheels).
+# ACE-Step's music models import vector_quantize_pytorch, which imports torch.distributed.nn,
+# which does `from torch.distributed import group, ReduceOp`. Without distributed support those
+# names don't exist, so every model load fails with "cannot import name 'group' from
+# 'torch.distributed'". Songs never use more than one GPU, so harmless stand-ins are enough:
+# no process group, a world of one, nothing initialised. Always on; does nothing when the build
+# has torch.distributed.
+# ---------------------------------------------------------------------------
+def _mirai_no_distributed_stubs(dist):
+    if dist.is_available() or hasattr(dist, "group"):
+        return False
+
+    class group:  # noqa: N801 (same name as torch's)
+        WORLD = None
+
+    class ReduceOp:
+        SUM, AVG, PRODUCT, MIN, MAX, BAND, BOR, BXOR, PREMUL_SUM = (
+            "sum", "avg", "product", "min", "max", "band", "bor", "bxor", "premul_sum")
+
+    stand_ins = {
+        "group": group,
+        "GroupMember": group,
+        "ReduceOp": ReduceOp,
+        "is_initialized": lambda: False,
+        "get_world_size": lambda group=None: 1,
+        "get_rank": lambda group=None: 0,
+    }
+    for name, value in stand_ins.items():
+        if not hasattr(dist, name):
+            setattr(dist, name, value)
+    print("[mirai] This PyTorch build has no torch.distributed (AMD's Windows build); added stand-ins so the music model can load", flush=True)
+    return True
+
+
+try:
+    import importlib.abc as _mirai_abc
+    import sys as _mirai_sys
+
+    class _MiraiDistributedFix(_mirai_abc.MetaPathFinder):
+        """Adds the stand-ins right after torch.distributed loads, before anything imports names from it."""
+
+        def find_spec(self, name, path=None, target=None):
+            if name != "torch.distributed":
+                return None
+            for finder in _mirai_sys.meta_path:
+                if finder is self or not hasattr(finder, "find_spec"):
+                    continue
+                spec = finder.find_spec(name, path, target)
+                if spec is not None and spec.loader is not None and hasattr(spec.loader, "exec_module"):
+                    orig_exec = spec.loader.exec_module
+
+                    def exec_module(module, _orig=orig_exec):
+                        _orig(module)
+                        try:
+                            _mirai_no_distributed_stubs(module)
+                        except Exception as exc:  # never block startup
+                            print(f"[mirai] Could not add torch.distributed stand-ins: {exc}", flush=True)
+
+                    spec.loader.exec_module = exec_module
+                    return spec
+            return None
+
+    if "torch.distributed" in _mirai_sys.modules:
+        _mirai_no_distributed_stubs(_mirai_sys.modules["torch.distributed"])
+    else:
+        _mirai_sys.meta_path.insert(0, _MiraiDistributedFix())
+except Exception as _exc:  # never block startup
+    print(f"[mirai] torch.distributed check skipped: {_exc}", flush=True)
+
+
 if os.environ.get("MIRAI_ATTN") == "safe":
     try:
         import torch

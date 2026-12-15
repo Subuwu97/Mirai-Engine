@@ -76,7 +76,7 @@ Use this for a Radeon RX 7000/9000 card, such as an RX 7900 XTX, on Windows. The
 | | |
 |---|---|
 | Install / Update | installs uv if needed → `git clone` (or `git pull`) → `uv sync` → writes ACE-Step's `.env` |
-| Model settings | DiT model, planner (LM: **Auto** sizes it to the GPU, or **None**), optional second DiT (**Swap** loads it on demand, or **Keep both loaded**), port, listen address (0.0.0.0 by default), API key, written to `.env` and passed to the process |
+| Model settings | **✨ Best for this GPU** (Auto picks the audio model, planner and AMD precision that fit), or pick by hand: DiT model, planner (LM, or **None**), optional second DiT (**Swap** loads it on demand, or **Keep both loaded**), port, listen address (0.0.0.0 by default), API key, written to `.env` and passed to the process |
 | ACE-Step API key | Made by the engine on first start (and on upgrade to 0.10 if none was set). Mirai Music fetches it with the engine token (`GET /ace-key`), so ACE-Step's port is locked without any copying. **🔑 New key** makes another one; restart the model to use it |
 | Run | `uv run acestep-api`, health-checked, auto-start on boot, auto-restart on crash with backoff |
 | Web UI | `uv run acestep` on port 7860 (Gradio) for LoRA training |
@@ -152,9 +152,11 @@ To turn it on: dashboard → **🎬 Video clips** → tick **Allow Mirai Music t
 
 **Static instead of music:** on some ROCm setups, PyTorch's fast fused attention kernels return garbage instead of failing, so songs come out as noise. **🩺 Test GPU** runs matrix multiply, attention (each kernel), convolutions and normalisation on the GPU, compares them with the CPU, and turns on the fix it finds. **Attention kernels → Auto** does this by itself when Mirai Music reports a static song: it switches to **safe attention** (fused kernels off via `pyhooks/sitecustomize.py`, plus no flash-attn), restarts the model, and Mirai Music regenerates. If even basic math fails the test, the ROCm PyTorch build doesn't fit the GPU or driver. In that case, Reinstall for AMD with another ROCm index (e.g. `rocm6.3`).
 
-**AMD precision:** ACE-Step runs the audio model in **float32** on AMD by default. That's safe, but it uses twice the memory, so even turbo needs about 9–10 GB. **float16** halves that. **bfloat16** (opt-in, untested) also halves it and keeps float32's range, so it's less likely to overflow into silence; RX 7000 cards and newer support it. If songs come out silent or fail with NaN errors in float16 or bfloat16, go back to float32; the automatic fix for silent songs does that by itself.
+**AMD precision:** **Auto** (default) picks float32 or bfloat16 as described below. By hand: ACE-Step's own default on AMD is **float32**. That's safe, but it uses twice the memory, so even turbo needs about 9–10 GB. **float16** halves that. **bfloat16** (opt-in, untested) also halves it and keeps float32's range, so it's less likely to overflow into silence; RX 7000 cards and newer support it. If songs come out silent or fail with NaN errors in float16 or bfloat16, go back to float32; the automatic fix for silent songs does that by itself.
 
 **Audio model weights → INT8** (opt-in, untested on AMD): loads the audio model's weights as 8-bit integers with torchao, about half its GPU memory, with a small loss in quality. It needs torchao, which AMD's native Windows build can't run; where it's missing, ACE-Step logs a warning and loads full weights. Style training always uses full weights.
+
+**"cannot import name 'group' from 'torch.distributed'" on native Windows AMD:** AMD's Windows PyTorch is built without `torch.distributed` (the multi-GPU part of PyTorch). Every ACE-Step music model loads a quantizer library (`vector_quantize_pytorch`) that imports it anyway, so the model failed to load. Since 0.12 the engine's Python hook (`pyhooks/sitecustomize.py`) adds harmless stand-ins when a PyTorch build has no `torch.distributed`: one GPU, no process group. The model log says *added stand-ins so the music model can load* when it happens. Builds that have `torch.distributed` (Linux, WSL, NVIDIA) are left alone. Nothing to reinstall: the hook runs every time the model starts.
 
 **Who is using the GPU?** If an out-of-memory error says most of the GPU is used "by another program", list everything holding the AMD GPU:
 
@@ -166,14 +168,22 @@ Before style training, the engine unloads the cover-art model and stops leftover
 
 **Leftover processes:** if the engine was killed (RAM, crash), an old model process can survive and keep the GPU full, so even the smallest model then runs out. The engine now stops such leftovers before every start. **🧹 Free GPU memory** does it on demand, and the log names anything else using the GPU.
 
-**Planner (LM) → Auto** (default since 0.9) picks the planner from the GPU the music model runs on:
+**✨ Best for this GPU** (default since 0.12): the audio model, the planner, AMD precision and GPU memory are on **Auto**, and the engine picks the best-sounding setup that fits the card the music model runs on. It weighs, most important first: the audio model (XL SFT sounds best), having a planner at all, keeping everything on the GPU, two takes per song (one on 12 GB cards and smaller), a bigger planner, and on AMD float32 over bfloat16. The sizes come from ACE-Step's own table, with 10% kept free (and another half GB on Windows, where the desktop shares the card), because on Windows a setup that doesn't fit borrows system RAM and gets many times slower instead of failing.
 
-| GPU memory | Planner |
+| GPU | Auto picks |
 |---|---|
-| under 7 GB | none (Custom mode only in Mirai Music) |
-| 7–13 GB, or AMD in float32 under 20 GB | `acestep-5Hz-lm-0.6B` |
-| 13 GB+ | `acestep-5Hz-lm-1.7B` |
+| RX 7900 XTX / 24 GB AMD | `acestep-v15-xl-sft`, bfloat16, planner 1.7B, all on the GPU, 2 takes |
+| 24 GB NVIDIA | `acestep-v15-xl-sft`, planner 1.7B, all on the GPU, 2 takes |
+| 32 GB+ | `acestep-v15-xl-sft`, planner 4B, 2 takes (float32 on AMD from 40 GB) |
+| 16 GB | `acestep-v15-xl-sft`, planner 0.6B, 1 take |
+| 12 GB | `acestep-v15-sft`, planner 0.6B, 1 take |
+| 8 GB | `acestep-v15-turbo`, planner 0.6B, models wait in RAM |
+| under 7 GB | `acestep-v15-turbo`, no planner (Custom mode only in Mirai Music) |
 | unknown | ACE-Step's own choice |
+
+**bfloat16 on AMD:** on a 24 GB card XL only fits next to a planner in bfloat16, so Auto uses it there. bfloat16 is how ACE-Step's weights are stored and what NVIDIA cards always run, but songs in bfloat16 on AMD are less tested than float32. If a song comes out silent or as static, the engine switches Auto to float32 for good (the first fix it tries), re-plans around it (on 24 GB: `acestep-v15-sft` with planner 1.7B), restarts the model and Mirai Music makes the song again. **Try GPU-only again** lets Auto try bfloat16 once more.
+
+Anything you pick by hand is kept, and Auto chooses the rest around it (pick planner 4B, and Auto still fits the audio model around it). **✨ Best for this GPU** in Model settings puts everything back on Auto. Installs from before 0.12 move to Auto once on first start; the first model start logs what they had, so you can pick those again by hand. Mirai Music reads the plan too: its takes, song quality and video clip quality default to what suits the card.
 
 The dashboard shows what Auto picked and why. **None** turns the planner off: Mirai Music then hides Simple mode, Thinking, Auto-enhance, ✍ lyrics and 🎲 Inspire, since they all need it. An install that was saved on the old default (LM 1.7B) moves to Auto on first start; pick 1.7B again by hand to keep it.
 
