@@ -17,7 +17,7 @@ const sample = {
     { name: 'Microsoft Basic Display Adapter', pnp: 'ROOT\\BASICDISPLAY\\0000', ram: 0, err: 0 },
   ],
   usage: [
-    { name: 'luid_0x00000000_0x0000E8C2_phys_0', dedicated: 3.2 * GB },
+    { name: 'luid_0x00000000_0x0000E8C2_phys_0', dedicated: 3.2 * GB, shared: 5 * GB },
     { name: 'luid_0x00000000_0x0000F1A4_phys_0', dedicated: 0.1 * GB },
   ],
 };
@@ -30,6 +30,7 @@ test('Windows GPU list: big card sized from the registry, built-in graphics set 
   assert.equal(xtx.memTotalMB, 24576);           // not the 4 GB AdapterRAM ceiling
   assert.equal(xtx.integrated, false);
   assert.equal(xtx.memUsedMB, Math.round(3.2 * 1024));
+  assert.equal(xtx.memSharedMB, 5 * 1024);       // system RAM Windows lends the card
   assert.equal(gpus.find((g) => /Graphics/.test(g.name)).integrated, true);
   const info = windowsGpuInfo(gpus);
   assert.equal(info.available, true);
@@ -49,6 +50,7 @@ test('Windows GPU list: single objects, missing sizes, PyTorch fallback, junk', 
   assert.equal(gpus.length, 1);
   assert.equal(gpus[0].memTotalMB, 0);           // AdapterRAM at its ceiling isn't trusted
   assert.equal(gpus[0].memUsedMB, null);
+  assert.equal(gpus[0].memSharedMB, null);
   const info = windowsGpuInfo(gpus, { torchMB: 24560, torchName: 'AMD Radeon RX 7900 XTX' });
   assert.equal(info.gpus[0].memTotalMB, 24560);
   assert.equal(info.gpus[0].integrated, false);
