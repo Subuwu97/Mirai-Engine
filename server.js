@@ -11,10 +11,11 @@ import { randomBytes, timingSafeEqual, scryptSync, createHash } from 'node:crypt
 import { fileURLToPath } from 'node:url';
 import { parseWindowsRocmWheels } from './lib/winrocm.js';
 import { WIN_GPU_SCRIPT, parseWindowsGpus, windowsGpuInfo } from './lib/wingpu.js';
+import { noteStartStep, startBreakdown, fmtSecs } from './lib/startsteps.js';
 import { fitEstimate, fitAdvice, bestSetup, describeSetup, plannerSize, defaultTakes } from './lib/fit.js';
 import { VIDEO_MODEL, QUALITIES, clipRequest, pickTier, estimates as videoEstimates, recordTiming, shouldPauseMusic } from './lib/video.js';
 
-const VERSION = '0.12.0';
+const VERSION = '0.12.1';
 const IS_WIN = process.platform === 'win32';
 // WSL2 on Windows: the GPU appears as /dev/dxg (no /dev/kfd, no /sys/class/drm cards)
 const IS_WSL = process.platform === 'linux' && (fs.existsSync('/dev/dxg') || /microsoft/i.test((() => { try { return fs.readFileSync('/proc/version', 'utf8'); } catch { return ''; } })()));
@@ -123,6 +124,7 @@ function log(src, text) {
     if (src === 'api' && /out of memory|OutOfMemoryError|HIP error: out of memory/i.test(line)) { lastOom = Date.now(); if (/total capacity/.test(line)) lastOomText = line; onGpuOom(); }
     if (src === 'api' && /AudioSaver\].*(failed|Failed)|ffmpeg executable not found/.test(line)) logs.push({ n: ++logSeq, t: Date.now(), src: 'manager', text: '⚠ ACE-Step couldn\'t save the audio file (see the line above). For MP3 it needs ffmpeg. The engine installs a private copy on the next model start, or run apt install ffmpeg.' });
     logs.push({ n: ++logSeq, t: Date.now(), src, text: line.slice(0, 2000) });
+    if (src === 'api' && procs.api) noteStartStep(procs.api, line);
   }
   if (logs.length > LOG_MAX) logs.splice(0, logs.length - LOG_MAX);
 }
@@ -568,6 +570,13 @@ function rocmEnv() {
   // As ACE-Step's start_api_server_rocm.bat: no Triton/inductor compiler on Windows ROCm, and quiet tokenizers.
   if (IS_WIN) Object.assign(env, { TORCH_COMPILE_BACKEND: 'eager', TOKENIZERS_PARALLELISM: 'false' });
   if (state.rocm.device !== '') env.HIP_VISIBLE_DEVICES = state.rocm.device;
+  // MIOpen keeps the GPU kernels it compiles and tunes in a cache. Its default folders live under $HOME, which
+  // Windows doesn't set, so the cache can be lost and the first song after every start compiles them again.
+  // Keep it next to the engine's data instead (unless you chose a folder yourself).
+  const miopen = path.join(DATA, 'miopen-cache');
+  try { fs.mkdirSync(miopen, { recursive: true }); } catch { /* MIOpen falls back to its own default */ }
+  if (!process.env.MIOPEN_USER_DB_PATH) env.MIOPEN_USER_DB_PATH = miopen;
+  if (!process.env.MIOPEN_CUSTOM_CACHE_DIR) env.MIOPEN_CUSTOM_CACHE_DIR = miopen;
   return env;
 }
 
@@ -865,6 +874,8 @@ function start(p, { fromJob = false } = {}) {
   p.startedAt = Date.now();
   p.spillWarned = false;
   p.lastError = null;
+  p.step = null;
+  p.steps = [];
   log('manager', `Starting ${PROC_LABEL[p.name] || p.name} on port ${portOf(p)}…`);
   const childEnv = processEnv(p);
   if (p.name === 'api') p.keyUsed = childEnv.ACESTEP_API_KEY || '';
@@ -909,7 +920,14 @@ function watchHealth(p) {
   p.healthTimer = setInterval(async () => {
     if (!p.child) return clearInterval(p.healthTimer);
     const ok = await probe(`http://127.0.0.1:${portOf(p)}${p.name === 'ui' ? '/' : '/health'}`);
-    if (ok && p.status !== 'running') { p.status = 'running'; log('manager', `${p.name} is ready ✓`); }
+    if (ok && p.status !== 'running') {
+      const took = Date.now() - (p.startedAt || Date.now());
+      const parts = p.name === 'api' ? startBreakdown(p) : '';
+      p.status = 'running';
+      p.step = null;
+      p.readyMs = took;
+      log('manager', `${p.name} is ready ✓ (took ${fmtSecs(took)}${parts ? `: ${parts}` : ''})`);
+    }
     if (!ok && p.status === 'running') p.status = 'starting';
   }, 2000);
 }
@@ -2147,6 +2165,8 @@ function heartbeat() {
 const procView = (p) => ({
   status: p.status, pid: p.pid ?? null, port: portOf(p), startedAt: p.child ? p.startedAt : null,
   restarts: p.restarts, lastError: p.lastError ?? null, restartPending: Boolean(p.restartTimer),
+  step: p.status === 'starting' && p.step ? { text: p.step.text, since: p.step.at } : null,
+  readyMs: p.readyMs ?? null,
 });
 
 async function status() {
