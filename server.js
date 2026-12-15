@@ -11,9 +11,10 @@ import { randomBytes, timingSafeEqual, scryptSync, createHash } from 'node:crypt
 import { fileURLToPath } from 'node:url';
 import { parseWindowsRocmWheels } from './lib/winrocm.js';
 import { WIN_GPU_SCRIPT, parseWindowsGpus, windowsGpuInfo } from './lib/wingpu.js';
+import { fitEstimate, fitAdvice } from './lib/fit.js';
 import { VIDEO_MODEL, QUALITIES, clipRequest, pickTier, estimates as videoEstimates, recordTiming, shouldPauseMusic } from './lib/video.js';
 
-const VERSION = '0.11.1';
+const VERSION = '0.11.2';
 const IS_WIN = process.platform === 'win32';
 // WSL2 on Windows: the GPU appears as /dev/dxg (no /dev/kfd, no /sys/class/drm cards)
 const IS_WSL = process.platform === 'linux' && (fs.existsSync('/dev/dxg') || /microsoft/i.test((() => { try { return fs.readFileSync('/proc/version', 'utf8'); } catch { return ''; } })()));
@@ -597,7 +598,29 @@ function resolvePlanner() {
   const amdFp32 = state.installedBackend === 'amd' && (state.env.MIRAI_ROCM_DTYPE || 'float32') === 'float32';
   if (gb < 7) return { setting, model: null, off: true, why: `${gb.toFixed(0)} GB GPU: too small for a planner next to the audio model` };
   if (gb < 13 || (amdFp32 && gb < 20)) return { setting, model: 'acestep-5Hz-lm-0.6B', off: false, why: `${gb.toFixed(0)} GB GPU` };
+  // The XL audio model in float32 takes about 18 GB by itself: only the small planner fits next to it on 24 GB.
+  if (amdFp32 && gb < 28 && /xl/i.test(state.env.ACESTEP_CONFIG_PATH || '')) return { setting, model: 'acestep-5Hz-lm-0.6B', off: false, why: `${gb.toFixed(0)} GB GPU, XL model in float32` };
   return { setting, model: 'acestep-5Hz-lm-1.7B', off: false, why: `${gb.toFixed(0)} GB GPU` };
+}
+/** Does the configured setup fit the GPU? (rough, see lib/fit.js) */
+function currentFit() {
+  const mode = state.env.MIRAI_MEMORY || 'auto';
+  const amd = state.installedBackend === 'amd';
+  const dtype = amd ? (['float16', 'bfloat16'].includes(state.env.MIRAI_ROCM_DTYPE) ? state.env.MIRAI_ROCM_DTYPE : 'float32') : 'bfloat16';
+  const mem = memoryEnv();
+  return fitEstimate({
+    audioModel: state.env.ACESTEP_CONFIG_PATH || 'acestep-v15-turbo',
+    keptModels: swapSecond() ? [] : secondModels(),
+    planner: trainingMode ? null : resolvePlanner().model,
+    dtype: trainingMode && amd ? (state.env.MIRAI_TRAIN_DTYPE || 'bfloat16') : dtype,
+    int8: !trainingMode && state.env.MIRAI_INT8 === 'on',
+    offload: mem.ACESTEP_OFFLOAD_TO_CPU === 'true' || ['save', 'cpu-planner'].includes(mode),
+    gpuMB: modelGpuMB(),
+  });
+}
+function fitTips(fit) {
+  const amd = state.installedBackend === 'amd';
+  return fitAdvice(fit, { amd, dtype: amd ? (state.env.MIRAI_ROCM_DTYPE || 'float32') : 'bfloat16', planner: resolvePlanner().model, kept: swapSecond() ? [] : secondModels() });
 }
 /** Second (and third) audio model: swap = loaded only when a song asks for it, keep = always loaded. */
 const secondModels = () => ['ACESTEP_CONFIG_PATH2', 'ACESTEP_CONFIG_PATH3'].map((k) => state.env[k]).filter(Boolean);
@@ -782,6 +805,7 @@ function start(p, { fromJob = false } = {}) {
   p.wanted = true;
   p.status = 'starting';
   p.startedAt = Date.now();
+  p.spillWarned = false;
   p.lastError = null;
   log('manager', `Starting ${PROC_LABEL[p.name] || p.name} on port ${portOf(p)}…`);
   const childEnv = processEnv(p);
@@ -1323,6 +1347,14 @@ async function ensureFfmpeg() {
 /** Start after making sure no stale model is sitting on the GPU. */
 async function cleanStart(p) {
   if (p.name === 'api' || p.name === 'ui') { await refreshGpu(); await writeAceEnv().catch(() => {}); }
+  if (p.name === 'api') {
+    const fit = currentFit();
+    if (!fit.fits) {
+      log('manager', `⚠ This model setup needs about ${fit.needGB} GB of GPU memory (${fit.parts.map((x) => `${x.what} ${x.gb} GB`).join(', ')}), but the GPU has ${fit.haveGB} GB. ` +
+        (IS_WIN ? 'On Windows the driver then borrows system RAM, so loading can take 20 minutes or more and songs get much slower. ' : 'It will probably run out of memory. ') +
+        `Faster: ${fitTips(fit).join('; ')}.`);
+    }
+  }
   if (!p.child) await freeGpu();
   if (!p.child && p.name === 'api') await ensureFfmpeg();
   start(p);
@@ -1368,7 +1400,12 @@ async function gpuInfo() {
 let winGpuCache = { at: 0, gpus: [], pending: null };
 function windowsGpus() {
   if (Date.now() - winGpuCache.at < 10_000) return Promise.resolve(winGpuCache.gpus);
-  if (winGpuCache.pending) return winGpuCache.pending;
+  // PowerShell's memory counters can take many seconds while the PC is busy loading a model. Answer with
+  // the last reading and refresh in the background, so /status (which Mirai Music waits on) stays quick.
+  if (winGpuCache.at) { if (!winGpuCache.pending) readWindowsGpus(); return Promise.resolve(winGpuCache.gpus); }
+  return winGpuCache.pending || readWindowsGpus();
+}
+function readWindowsGpus() {
   winGpuCache.pending = new Promise((resolve) => {
     // -EncodedCommand (UTF-16LE, base64) passes the multi-line script without any quoting trouble.
     execFile('powershell.exe', ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-EncodedCommand', Buffer.from(WIN_GPU_SCRIPT, 'utf16le').toString('base64')],
@@ -1379,10 +1416,23 @@ function windowsGpus() {
           log('manager', `⚠ Couldn't read the GPU list from Windows: ${String(err.message).split('\n')[0]}`);
         }
         winGpuCache = { ...winGpuCache, at: Date.now(), gpus, pending: null };
+        noteSharedSpill(gpus);
         resolve(gpus);
       });
   });
   return winGpuCache.pending;
+}
+
+/** Windows lends system RAM to a GPU whose own memory is full. Say so once per model start: it's why loading crawls. */
+function noteSharedSpill(gpus) {
+  const card = gpus.find((g) => !g.integrated && g.memSharedMB != null);
+  if (!card || !procs.api.child || procs.api.spillWarned) return;
+  if (card.memSharedMB < 2048 || (card.memTotalMB && card.memUsedMB < card.memTotalMB * 0.85)) return;
+  procs.api.spillWarned = true;
+  const fit = currentFit();
+  log('manager', `⚠ The GPU's own memory is full and Windows is lending it ${(card.memSharedMB / 1024).toFixed(1)} GB of system RAM. ` +
+    'That makes loading the model and making songs many times slower.' +
+    (fit.fits ? ' Stop the cover-art or video model if one is loaded, or use a lighter setup.' : ` This setup needs about ${fit.needGB} GB and the card has ${fit.haveGB} GB. Faster: ${fitTips(fit).join('; ')}.`));
 }
 
 /** After an AMD install: ask PyTorch how big the GPU is, for setups where no other tool can say (Windows fallback, WSL). */
@@ -1595,6 +1645,9 @@ async function aceApi(method, p, body, timeoutMs = 120_000) {
       body: body ? JSON.stringify(body) : undefined, signal: AbortSignal.timeout(timeoutMs),
     });
   } catch (err) {
+    if (err?.name === 'TimeoutError' && procs.api.child) {
+      throw new Error(`ACE-Step was still working on ${p} after ${Math.round(timeoutMs / 60_000) || 1} minutes, so the engine gave up waiting. The model is still running: see the engine log for what it was doing.`);
+    }
     // The model process usually died: give the exit reason a moment to arrive, then explain it.
     await new Promise((r) => setTimeout(r, 2500));
     throw new Error(modelDiedReason(from, err));
@@ -1671,15 +1724,25 @@ function nanAdvice() {
 }
 
 /** Wait until the ACE-Step API answers after a (re)start. */
-async function waitForApi(timeoutMs) {
-  const until = Date.now() + timeoutMs;
-  while (Date.now() < until) {
+async function waitForApi(timeoutMs = TRAIN_WAIT.apiStart) {
+  const started = Date.now();
+  while (Date.now() - started < timeoutMs) {
     if (procs.api.status === 'running') return;
     if (procs.api.status === 'crashed' || (!procs.api.child && !procs.api.restartTimer)) throw new Error(`The model didn't start for training: ${procs.api.lastError || 'see the log'}`);
     await new Promise((r) => setTimeout(r, 1000));
   }
-  throw new Error('The model took too long to start for training');
+  throw new Error(`The model didn't answer within ${Math.round(timeoutMs / 60_000)} minutes of starting for training. See the engine log for what it was doing.`);
 }
+
+// How long each training step may take. Big models in float32 on Windows can take 20+ minutes just to load,
+// so these are generous; a step whose model process dies still fails at once (see waitForApi and aceApi).
+const TRAIN_WAIT = {
+  apiStart: 60 * 60_000,   // restart in training mode until ACE-Step answers
+  init: 90 * 60_000,       // load the music model
+  scan: 30 * 60_000,       // read the songs
+  start: 30 * 60_000,      // ACE-Step prepares the model for training before it answers
+  firstStep: 30 * 60_000,  // from "start" until ACE-Step reports it is training
+};
 
 async function runTraining(j) {
   const dir = jobDir(j);
@@ -1696,7 +1759,7 @@ async function runTraining(j) {
         clearTimeout(musicResumeTimer);
         if (procs.vid.child) await stop(procs.vid);
         if (!procs.api.child) { procs.api.restarts = 0; await cleanStart(procs.api); }
-        await waitForApi(15 * 60_000);
+        await waitForApi();
       }
     }
     if (!procs.api.child || procs.api.status !== 'running') throw new Error('Start the music model (ACE-Step API) first. Training uses it');
@@ -1716,21 +1779,25 @@ async function runTraining(j) {
       set({ status: 'scanning', stage: 'Restarting the model for training', progress: 0.01, startedAt: Date.now(), error: null });
       log('manager', `Style “${j.name}”: restarting the model in training mode (everything on the GPU, planner off)…`);
       await stop(procs.api); procs.api.restarts = 0; await cleanStart(procs.api);
-      await waitForApi(15 * 60_000);
+      await waitForApi();
     }
     // ACE-Step loads the music model lazily on the first song; its training routes don't, so load it now.
     const health = await aceApi('GET', '/health').catch(() => ({}));
     if (!health.models_initialized) {
       set({ status: 'scanning', stage: 'Loading the music model', progress: 0.01, startedAt: Date.now(), error: null });
       log('manager', `Style “${j.name}”: loading the music model first (ACE-Step loads it on first use)…`);
-      await aceApi('POST', '/v1/init', { model: state.env.ACESTEP_CONFIG_PATH || undefined, init_llm: false }, 30 * 60_000);
+      const loadFrom = Date.now();
+      const tick = setInterval(() => set({ stage: `Loading the music model (${Math.round((Date.now() - loadFrom) / 60_000)} min so far)` }), 60_000);
+      try { await aceApi('POST', '/v1/init', { model: state.env.ACESTEP_CONFIG_PATH || undefined, init_llm: false }, TRAIN_WAIT.init); }
+      finally { clearInterval(tick); }
+      log('manager', `Style “${j.name}”: music model loaded in ${((Date.now() - loadFrom) / 60_000).toFixed(1)} min`);
     }
     set({ status: 'scanning', stage: 'Reading your songs', progress: 0.02, startedAt: j.startedAt || Date.now(), error: null });
     log('manager', `Style “${j.name}”: scanning ${j.files.length} song(s)`);
     const scan = await aceApi('POST', '/v1/dataset/scan', {
       audio_dir: path.join(dir, 'audio'), dataset_name: `mirai_${j.id}`,
       custom_tag: j.trigger, tag_position: 'prepend', all_instrumental: Boolean(j.settings.instrumental),
-    });
+    }, TRAIN_WAIT.scan);
     const labeled = (scan.samples || []).filter((x) => x.labeled !== false).length;
     log('manager', `Style “${j.name}”: ${scan.num_samples} sample(s), ${labeled} with captions`);
     if (j.stopRequested) throw Object.assign(new Error('Stopped'), { stopped: true });
@@ -1763,7 +1830,7 @@ async function runTraining(j) {
       train_epochs: s.epochs, train_batch_size: 1, gradient_accumulation: Math.max(1, Math.min(4, tensors)),
       save_every_n_epochs: Math.max(1, Math.round(s.epochs / 4)), training_shift: 3.0, training_seed: 42,
       gradient_checkpointing: true,
-    });
+    }, TRAIN_WAIT.start);
     let seenTraining = false;
     const trainStartAt = Date.now();
     let statusFails = 0, nanCount = 0;
@@ -1811,7 +1878,7 @@ async function runTraining(j) {
         break;
       }
       if (!seenTraining && st.error) throw new Error(st.error);
-      if (!seenTraining && Date.now() - trainStartAt > 120_000) throw new Error(`Training never started: ${st.status || 'no status from ACE-Step'}`);
+      if (!seenTraining && Date.now() - trainStartAt > TRAIN_WAIT.firstStep) throw new Error(`Training never started: ${st.status || 'no status from ACE-Step'}`);
     }
     if (j.stopRequested) throw Object.assign(new Error('Stopped'), { stopped: true });
 
@@ -2050,6 +2117,7 @@ async function status() {
     gpu: await refreshGpu(),
     modelGpuMB: modelGpuMB(),
     planner: resolvePlanner(),
+    fit: (() => { const f = currentFit(); return { ...f, tips: fitTips(f) }; })(),
     models: { primary: state.env.ACESTEP_CONFIG_PATH || 'acestep-v15-turbo', others: secondModels(), swap: swapSecond() },
     user: (() => { try { return os.userInfo().username; } catch { return null; } })(),
     disk: await diskFree(),

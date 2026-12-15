@@ -669,9 +669,12 @@
     const plText = pl.off ? 'no planner' : pl.model ? pl.model.replace('acestep-5Hz-lm-', 'LM ') : 'LM picked by ACE-Step';
     $('plannerNote').textContent = 'Planner now: ' + plText + (pl.setting === 'auto' && pl.why ? ' (' + pl.why + ')' : '') +
       ((st.models && st.models.swap) ? ' · second model loads when a song asks for it' : '');
+    const apiUpNow = ['running', 'starting'].includes(api.status);
     $('apiLine').textContent = plText + ' · port ' + api.port +
       (api.startedAt ? ' · up ' + ago(api.startedAt) : '') + (api.lastError ? ' · last exit: ' + api.lastError : '') + (api.restartPending ? ' · restarting soon…' : '') +
-      (api.status === 'starting' ? ' · first start downloads the model weights, watch the log' : '');
+      (api.status === 'starting' ? ' · first start downloads the model weights, watch the log' : '') +
+      (st.fit && !st.fit.fits ? ' · ⚠ this setup needs about ' + st.fit.needGB + ' GB, the GPU has ' + st.fit.haveGB + ' GB' + (st.fit.tips && st.fit.tips.length ? ' (faster: ' + st.fit.tips.join('; ') + ')' : '') : '') +
+      (() => { const g = st.gpu && st.gpu.gpus && st.gpu.gpus.find((x) => !x.integrated && x.memSharedMB > 2048); return g && apiUpNow ? ' · ⚠ Windows is lending the GPU ' + (g.memSharedMB / 1024).toFixed(1) + ' GB of system RAM, which makes everything much slower' : ''; })();
     const apiUp = ['running', 'starting', 'stopping'].includes(api.status);
     show($('startBtn'), !apiUp); show($('restartBtn'), apiUp); show($('stopBtn'), apiUp);
     $('startBtn').disabled = !st.installed || jobRunning;
@@ -890,8 +893,8 @@
     const need = mode === 'save' ? Math.max(...parts) + 1.5 : mode === 'auto' && vram < 20 ? Math.max(parts[0] + parts[2], parts[1]) + parts[0] * 0.3 + 1 : parts.reduce((a, b) => a + b, 0) + 1.5;
     const tight = need > vram * 0.92;
     show($('fitNote'), tight);
-    if (tight) $('fitNote').innerHTML = '⚠ These models need about <b>' + need.toFixed(1) + ' GB</b>, but your GPU has <b>' + vram.toFixed(1) + ' GB</b>, so it will probably run out of memory. ' +
-      (vram <= 13 ? 'For a ' + Math.round(vram) + ' GB card: <b>acestep-v15-turbo</b>, planner <b>Auto</b> (or <b>None</b>), second model on <b>Swap</b>, GPU memory <b>Auto</b>' + (fp32 ? ', and AMD precision <b>float16</b> to halve the audio model\'s memory' : '') + '.' : 'Pick a smaller LM, drop the second model, or use Save memory.');
+    if (tight) $('fitNote').innerHTML = '⚠ These models need about <b>' + need.toFixed(1) + ' GB</b>, but your GPU has <b>' + vram.toFixed(1) + ' GB</b>, so it will probably run out of memory (on Windows it borrows system RAM instead, and loading can take 20 minutes or more). ' +
+      (vram <= 13 ? 'For a ' + Math.round(vram) + ' GB card: <b>acestep-v15-turbo</b>, planner <b>Auto</b> (or <b>None</b>), second model on <b>Swap</b>, GPU memory <b>Auto</b>' + (fp32 ? ', and AMD precision <b>float16</b> to halve the audio model\'s memory' : '') + '.' : (fp32 ? 'Set AMD precision to <b>bfloat16</b> (half the audio model\'s memory), pick' : 'Pick') + ' a smaller LM, drop the second model, or use Save memory.');
   }
   document.addEventListener('change', (e) => { if (e.target.form && e.target.form.id === 'cfgForm') checkFit(); });
   setInterval(checkFit, 3000);
