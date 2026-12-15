@@ -11,10 +11,10 @@ import { randomBytes, timingSafeEqual, scryptSync, createHash } from 'node:crypt
 import { fileURLToPath } from 'node:url';
 import { parseWindowsRocmWheels } from './lib/winrocm.js';
 import { WIN_GPU_SCRIPT, parseWindowsGpus, windowsGpuInfo } from './lib/wingpu.js';
-import { fitEstimate, fitAdvice, bestSetup, describeSetup, plannerSize, defaultTakes } from './lib/fit.js';
+import { fitEstimate, fitAdvice, bestSetup, describeSetup, plannerSize, defaultTakes, coverArtFits, COVER_ART_GB } from './lib/fit.js';
 import { VIDEO_MODEL, QUALITIES, clipRequest, pickTier, estimates as videoEstimates, recordTiming, shouldPauseMusic } from './lib/video.js';
 
-const VERSION = '0.12.0';
+const VERSION = '0.12.1';
 const IS_WIN = process.platform === 'win32';
 // WSL2 on Windows: the GPU appears as /dev/dxg (no /dev/kfd, no /sys/class/drm cards)
 const IS_WSL = process.platform === 'linux' && (fs.existsSync('/dev/dxg') || /microsoft/i.test((() => { try { return fs.readFileSync('/proc/version', 'utf8'); } catch { return ''; } })()));
@@ -1008,20 +1008,32 @@ async function runImageQueue() {
 }
 
 /**
- * On 12 GB cards and smaller, don't keep the cover-art model loaded for its full idle time:
- * stop it a minute after the last cover, so the next song gets the GPU back.
+ * Give the GPU back to the music model after a cover, when the two don't fit on the card together:
+ *  - 12 GB cards and smaller: a minute after the last cover;
+ *  - bigger cards whose music setup leaves no room for the cover-art model (e.g. XL SFT + planner
+ *    1.7B on 24 GB): a few seconds after. Keeping it loaded for its idle time would overfill the card,
+ *    and on Windows the overflow silently goes to system RAM: RAM fills up and every song crawls.
+ * The next cover loads it again (it's a quick load from disk once downloaded).
  */
 let imageUnloadTimer = null;
+function coverArtSharesGpu() {
+  return coverArtFits(currentFit());
+}
 function scheduleImageUnload() {
   clearTimeout(imageUnloadTimer);
   const mb = modelGpuMB();
   const small = state.image.lowVram === 'on' || (state.image.lowVram !== 'off' && mb > 0 && mb < SMALL_GPU_MB);
-  if (!small || !procs.img.child) return;
+  const crowded = !small && state.image.lowVram !== 'off' && !coverArtSharesGpu();
+  if ((!small && !crowded) || !procs.img.child) return;
   imageUnloadTimer = setTimeout(() => {
     if (!procs.img.child || imageBusy || imageQueue.some((x) => x.status === 'queued')) return;
-    log('manager', 'Unloading the cover-art model to give the GPU back to the music model (small GPU).');
+    if (small) log('manager', 'Unloading the cover-art model to give the GPU back to the music model (small GPU).');
+    else {
+      const fit = currentFit();
+      log('manager', `Unloading the cover-art model: the music setup (${fit.needGB} GB) and cover art (about ${COVER_ART_GB} GB) don't fit on the ${fit.haveGB} GB card together, and keeping both would spill into system RAM.`);
+    }
     stop(procs.img).catch(() => {});
-  }, 60_000);
+  }, small ? 60_000 : 5_000);
   imageUnloadTimer.unref?.();
 }
 

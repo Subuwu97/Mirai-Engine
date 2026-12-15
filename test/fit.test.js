@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { fitEstimate, fitAdvice, plannerSize, bestSetup, describeSetup } from '../lib/fit.js';
+import { fitEstimate, fitAdvice, plannerSize, bestSetup, describeSetup, coverArtFits } from '../lib/fit.js';
 
 const GB = 1024;
 const GB24 = 24 * GB;
@@ -132,4 +132,14 @@ test('upgrade: Model settings from before move to Auto once, and what they were 
   const st = (await e.call('GET', '/status')).body;
   assert.equal(st.planner.model, 'acestep-5Hz-lm-0.6B');
   assert.equal(st.best.auto.planner, false);
+});
+
+test('cover art: no room next to XL SFT + planner 1.7B on a 24 GB Windows card, room next to turbo + 0.6B', () => {
+  // The RX 7900 XTX reports 24560 MB; this is what Auto picks there (about 17.9 GB).
+  const big = fitEstimate({ audioModel: 'acestep-v15-xl-sft', planner: 'acestep-5Hz-lm-1.7B', dtype: 'bfloat16', takes: 2, windows: true, gpuMB: 24560 });
+  assert.equal(big.fits, true);
+  assert.equal(coverArtFits(big), false, `need ${big.needGB} of ${big.limitGB}`);
+  const small = fitEstimate({ audioModel: 'acestep-v15-turbo', planner: 'acestep-5Hz-lm-0.6B', dtype: 'bfloat16', takes: 2, windows: true, gpuMB: 24560 });
+  assert.equal(coverArtFits(small), true, `need ${small.needGB} of ${small.limitGB}`);
+  assert.equal(coverArtFits({ needGB: 10, limitGB: 0, haveGB: 0 }), true); // GPU size unknown: leave it as before
 });
