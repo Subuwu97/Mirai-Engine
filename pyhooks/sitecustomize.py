@@ -532,12 +532,59 @@ if os.environ.get("MIRAI_ACE_FIXES") == "1":
             setattr(cls, name, serialized)
         print("[mirai] Model moves for style training run one at a time (avoids a crash in AMD's Windows runtime)", flush=True)
 
+    def _train_memory_report(mod):
+        # Prints, right before the first training steps, how much GPU memory is in use and which
+        # precision/device the decoder's weights are in. Style training on a 24 GB card overflowed into
+        # system RAM (Windows) without finishing a step; this shows where the memory goes.
+        # MIRAI_TRAIN_MEMREPORT=0 turns it off.
+        if os.environ.get("MIRAI_TRAIN_MEMREPORT", "1") == "0":
+            return
+        import torch
+
+        def report(self, when):
+            try:
+                gb = 1024 ** 3
+                dec = getattr(getattr(self, "model", None), "decoder", None)
+                by = {}
+                if dec is not None:
+                    for p in dec.parameters():
+                        key = f"{str(p.dtype).replace('torch.', '')}/{p.device.type}" + ("/trainable" if p.requires_grad else "")
+                        by[key] = by.get(key, 0) + p.numel() * p.element_size()
+                parts = ", ".join(f"{k} {v / gb:.1f} GB" for k, v in sorted(by.items(), key=lambda kv: -kv[1]))
+                if torch.cuda.is_available():
+                    free, total = torch.cuda.mem_get_info()
+                    gpu = (f"allocated {torch.cuda.memory_allocated() / gb:.1f} GB, reserved {torch.cuda.memory_reserved() / gb:.1f} GB, "
+                           f"peak {torch.cuda.max_memory_allocated() / gb:.1f} GB, free {free / gb:.1f} of {total / gb:.1f} GB")
+                else:
+                    gpu = "no GPU"
+                print(f"[mirai] Training memory {when}: GPU {gpu}; decoder weights: {parts}", flush=True)
+            except Exception as exc:
+                print(f"[mirai] Training memory report failed: {exc}", flush=True)
+
+        for cls_name in ("PreprocessedLoRAModule", "PreprocessedLoKRModule"):
+            cls = getattr(mod, cls_name, None)
+            orig = getattr(cls, "training_step", None) if cls is not None else None
+            if orig is None:
+                continue
+
+            def training_step(self, batch, *a, _orig=orig, **k):
+                n = getattr(self, "_mirai_mem_n", 0)
+                self._mirai_mem_n = n + 1
+                if n < 2:
+                    report(self, f"before step {n + 1}")
+                out = _orig(self, batch, *a, **k)
+                if n < 2:
+                    report(self, f"after forward {n + 1}")
+                return out
+
+            cls.training_step = training_step
+
     _POST_IMPORT = {
         "acestep.training.dataset_builder_modules.preprocess_context": _fix_context_latents,
         "fastapi.encoders": _fix_json,
     }
     _POST_IMPORT["acestep.training.configs"] = _lean_training_workers
-    _POST_IMPORT["acestep.training.trainer"] = _nan_trace
+    _POST_IMPORT["acestep.training.trainer"] = lambda m: (_nan_trace(m), _train_memory_report(m))
     _POST_IMPORT["acestep.api.train_api_runtime"] = _serialize_model_moves
     if os.environ.get("MIRAI_LEAN_LOAD", "1") != "0":
         _POST_IMPORT["acestep.llm_inference"] = _lean_planner
