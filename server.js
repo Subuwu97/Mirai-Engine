@@ -15,7 +15,7 @@ import { localRequest } from './lib/localrequest.js';
 import { fitEstimate, fitAdvice, bestSetup, describeSetup, plannerSize, defaultTakes, coverArtFits, COVER_ART_GB } from './lib/fit.js';
 import { VIDEO_MODEL, QUALITIES, clipRequest, pickTier, estimates as videoEstimates, recordTiming, shouldPauseMusic } from './lib/video.js';
 
-const VERSION = '0.12.7';
+const VERSION = '0.12.8';
 const IS_WIN = process.platform === 'win32';
 // WSL2 on Windows: the GPU appears as /dev/dxg (no /dev/kfd, no /sys/class/drm cards)
 const IS_WSL = process.platform === 'linux' && (fs.existsSync('/dev/dxg') || /microsoft/i.test((() => { try { return fs.readFileSync('/proc/version', 'utf8'); } catch { return ''; } })()));
@@ -1959,6 +1959,11 @@ async function runTraining(j) {
           throw new Error(`ACE-Step's training status keeps failing (HTTP 500). ${explainPreprocessFailure(trainLogFrom).replace(/^.*?Reason from ACE-Step: /, 'Last error: ')}`);
         }
         if (/HTTP 500/.test(err.message)) continue;
+        // A dropped connection while the model process is alive is a hiccup (busy server), not a failure.
+        if (procs.api.child && /Lost the connection/.test(err.message) && ++statusFails < 10) {
+          log('manager', `Style “${j.name}”: status check failed (${err.message.match(/\(([^)]+)\)/)?.[1] || 'connection'}), trying again`);
+          continue;
+        }
         throw err;
       }
       if (st.is_training) seenTraining = true;

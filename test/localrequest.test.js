@@ -38,3 +38,26 @@ test('reports HTTP errors and a refused connection', async () => {
   await new Promise((res) => srv.close(res));
   await assert.rejects(localRequest(port, 'GET', '/x', { timeoutMs: 2000 }), (e) => e.code === 'ECONNREFUSED');
 });
+
+test('uses a fresh connection per request (no keep-alive reuse)', async () => {
+  const seen = [];
+  const srv = await server((req, res) => { seen.push(req.socket.remotePort); res.end('ok'); });
+  try {
+    const port = srv.address().port;
+    for (let i = 0; i < 3; i++) await localRequest(port, 'GET', '/v1/training/status');
+    assert.equal(new Set(seen).size, 3);
+  } finally { srv.closeAllConnections?.(); srv.close(); }
+});
+
+test('repeats a GET once when the connection is reset, but never a POST', async () => {
+  let n = 0;
+  const srv = await server((req, res) => { if (++n === 1) { req.socket.destroy(); return; } res.end(`answer ${n}`); });
+  try {
+    const port = srv.address().port;
+    const r = await localRequest(port, 'GET', '/v1/training/status');
+    assert.equal(r.text, 'answer 2');
+    n = 0;
+    await assert.rejects(localRequest(port, 'POST', '/v1/training/start', { body: '{}' }), (e) => /ECONNRESET|socket hang up/.test(e.code || e.message));
+    assert.equal(n, 1);
+  } finally { srv.closeAllConnections?.(); srv.close(); }
+});
