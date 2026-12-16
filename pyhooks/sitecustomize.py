@@ -478,12 +478,45 @@ if os.environ.get("MIRAI_ACE_FIXES") == "1":
 
             cls.training_step = training_step
 
+    def _keep_parts_on_gpu(mod):
+        # When style training starts, ACE-Step moves the VAE, the text encoder and the model's encoder
+        # from the GPU to system RAM (about 1.5 GB). On AMD's Windows runtime those GPU-to-RAM copies
+        # crashed the process (access violation in amdhip64_7.dll) in 3 of 5 runs, seconds into the
+        # start. Training only uses the decoder and a 24 GB card has room for the rest, so on Windows
+        # leave them where they are. Skipped moves leave nothing for ACE-Step's restore() to undo.
+        # MIRAI_TRAIN_KEEP_ON_GPU=0 brings the moves back; =1 also skips them on other systems.
+        flag = os.environ.get("MIRAI_TRAIN_KEEP_ON_GPU", "")
+        if flag == "0" or (flag != "1" and sys.platform != "win32"):
+            return
+        cls = getattr(mod, "RuntimeComponentManager", None)
+        if cls is None:
+            return
+        said = {"done": False}
+
+        def make_skip(what):
+            def skip(self, *a, **k):
+                try:
+                    import torch
+                    if torch.cuda.is_available():
+                        torch.cuda.synchronize()
+                except Exception:
+                    pass
+                if not said["done"]:
+                    said["done"] = True
+                    print("[mirai] Style training: keeping the VAE, text encoder and model encoder on the GPU (moving them crashes AMD's Windows runtime)", flush=True)
+            return skip
+
+        for name, what in (("offload_vae_to_cpu", "VAE"), ("offload_text_encoder_to_cpu", "text encoder"), ("offload_model_encoder_to_cpu", "model encoder")):
+            if hasattr(cls, name):
+                setattr(cls, name, make_skip(what))
+
     _POST_IMPORT = {
         "acestep.training.dataset_builder_modules.preprocess_context": _fix_context_latents,
         "fastapi.encoders": _fix_json,
     }
     _POST_IMPORT["acestep.training.configs"] = _lean_training_workers
     _POST_IMPORT["acestep.training.trainer"] = _nan_trace
+    _POST_IMPORT["acestep.api.train_api_runtime"] = _keep_parts_on_gpu
     if os.environ.get("MIRAI_LEAN_LOAD", "1") != "0":
         _POST_IMPORT["acestep.llm_inference"] = _lean_planner
     if os.environ.get("MIRAI_INT8") == "on":
