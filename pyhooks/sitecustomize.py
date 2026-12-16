@@ -479,42 +479,64 @@ if os.environ.get("MIRAI_ACE_FIXES") == "1":
             cls.training_step = training_step
 
     def _keep_parts_on_gpu(mod):
-        # While preparing songs ACE-Step moves the decoder, and when training starts the VAE, the text encoder
-        # and the model's encoder,
-        # from the GPU to system RAM (about 1.5 GB). On AMD's Windows runtime those GPU-to-RAM copies
-        # crashed the process (access violation in amdhip64_7.dll) in 3 of 5 runs, seconds into the
-        # start. Training only uses the decoder and a 24 GB card has room for the rest, so on Windows
-        # leave them where they are. Skipped moves leave nothing for ACE-Step's restore() to undo.
-        # MIRAI_TRAIN_KEEP_ON_GPU=0 brings the moves back; =1 also skips them on other systems.
+        # ACE-Step's preprocessing moves the decoder (about 10 GB for XL) to system RAM and moves it back
+        # in a background thread *after* it has already reported "completed". The engine then starts
+        # training at once, and the training route moves the same decoder too: two threads copying it
+        # at the same time crashed amdhip64_7.dll (access violation) every run once models loaded fast
+        # from an SSD. On Windows, leave the decoder on the GPU during preprocessing, so there is nothing
+        # to move back (decoder_moved stays False for restore()); that also keeps 10 GB out of RAM.
+        # The smaller parts (VAE, text encoder, model encoder) are still moved off for training, as
+        # ACE-Step intends: keeping them on the GPU too overfilled a 24 GB card, Windows paged GPU memory
+        # into RAM and training crawled. Each move now waits for pending GPU work and frees the cache.
+        # MIRAI_TRAIN_KEEP_ON_GPU=0 restores ACE-Step's behaviour; =1 applies this on other systems too.
         flag = os.environ.get("MIRAI_TRAIN_KEEP_ON_GPU", "")
         if flag == "0" or (flag != "1" and sys.platform != "win32"):
             return
         cls = getattr(mod, "RuntimeComponentManager", None)
         if cls is None:
             return
+
+        def _sync():
+            try:
+                import torch
+                if torch.cuda.is_available():
+                    torch.cuda.synchronize()
+            except Exception:
+                pass
+
+        def _free():
+            try:
+                import torch
+                if torch.cuda.is_available():
+                    torch.cuda.synchronize()
+                    torch.cuda.empty_cache()
+            except Exception:
+                pass
+
         said = {"done": False}
 
-        def make_skip(what):
-            def skip(self, *a, **k):
-                try:
-                    import torch
-                    if torch.cuda.is_available():
-                        torch.cuda.synchronize()
-                except Exception:
-                    pass
-                if not said["done"]:
-                    said["done"] = True
-                    print("[mirai] Style training: keeping the model on the GPU while preparing songs and training (moving it crashes AMD's Windows runtime)", flush=True)
-            return skip
+        def keep_decoder(self, *a, **k):
+            _sync()
+            if not said["done"]:
+                said["done"] = True
+                print("[mirai] Style training: keeping the decoder on the GPU while preparing songs (moving it back raced with training start and crashed AMD's Windows runtime)", flush=True)
 
-        # Also the decoder (about 10 GB for XL) during preprocessing: ACE-Step marks preprocessing
-        # "completed" before its background thread has moved the decoder back to the GPU, so training
-        # started while that copy was still running and both threads moved the decoder at once. That
-        # race crashed amdhip64_7.dll every time once the models loaded quickly from an SSD. Left on
-        # the GPU, there is nothing to move back (decoder_moved stays False for restore()).
-        for name, what in (("offload_decoder_to_cpu", "decoder"), ("offload_vae_to_cpu", "VAE"), ("offload_text_encoder_to_cpu", "text encoder"), ("offload_model_encoder_to_cpu", "model encoder")):
-            if hasattr(cls, name):
-                setattr(cls, name, make_skip(what))
+        if hasattr(cls, "offload_decoder_to_cpu"):
+            cls.offload_decoder_to_cpu = keep_decoder
+
+        for name in ("offload_vae_to_cpu", "offload_text_encoder_to_cpu", "offload_model_encoder_to_cpu"):
+            orig = getattr(cls, name, None)
+            if orig is None:
+                continue
+
+            def careful(self, *a, _orig=orig, **k):
+                _sync()
+                try:
+                    return _orig(self, *a, **k)
+                finally:
+                    _free()
+
+            setattr(cls, name, careful)
 
     _POST_IMPORT = {
         "acestep.training.dataset_builder_modules.preprocess_context": _fix_context_latents,
