@@ -309,10 +309,40 @@ if os.environ.get("MIRAI_ACE_FIXES") == "1":
 
         cls._load_pytorch_model = _load_pytorch_model
 
+    def _lean_training_workers(mod):
+        # ACE-Step's trainer feeds data with 4 DataLoader worker processes and pinned (locked) RAM. On
+        # Windows every worker is a brand-new Python that loads PyTorch and ACE-Step again (about 2 GB
+        # each), so with the XL model loaded a 16 GB PC runs out of RAM at the first training step and
+        # Windows kills the engine. The data is a handful of small preprocessed tensors, so loading it
+        # in the main process costs nothing. MIRAI_TRAIN_WORKERS overrides the number.
+        cls = getattr(mod, "TrainingConfig", None)
+        if cls is None:
+            return
+        raw = os.environ.get("MIRAI_TRAIN_WORKERS", "")
+        if raw.strip().isdigit():
+            workers = int(raw)
+        elif sys.platform == "win32":
+            workers = 0
+        else:
+            return
+        orig_post = getattr(cls, "__post_init__", None)
+
+        def __post_init__(self, *a, **k):
+            if orig_post is not None:
+                orig_post(self, *a, **k)
+            self.num_workers = workers
+            if workers == 0:
+                self.persistent_workers = False
+                self.pin_memory = False
+
+        cls.__post_init__ = __post_init__
+        print(f"[mirai] Style training: {workers} data-loader worker process(es)" + (" (saves RAM on Windows)" if workers == 0 else ""), flush=True)
+
     _POST_IMPORT = {
         "acestep.training.dataset_builder_modules.preprocess_context": _fix_context_latents,
         "fastapi.encoders": _fix_json,
     }
+    _POST_IMPORT["acestep.training.configs"] = _lean_training_workers
     if os.environ.get("MIRAI_LEAN_LOAD", "1") != "0":
         _POST_IMPORT["acestep.llm_inference"] = _lean_planner
     if os.environ.get("MIRAI_INT8") == "on":
