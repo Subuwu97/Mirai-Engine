@@ -5,6 +5,39 @@
 import os
 
 # ---------------------------------------------------------------------------
+# AMD's ROCm SDK wheels (native Windows) run ROCm's `offload-arch` tool, with no time limit, on every
+# `import torch` to work out which GPU family's libraries to use, unless ROCM_SDK_TARGET_FAMILY says
+# so already. offload-arch can hang while the GPU is busy, and every Python that loads torch (data
+# workers, helpers) starts one more: on one PC 1,334 hung copies held 12 GB of RAM until Windows ran
+# out of memory. When the installed SDK has only one family there's nothing to discover, so name it.
+# Runs before torch is imported and is inherited by every child process. Does nothing elsewhere.
+# ---------------------------------------------------------------------------
+def _mirai_pin_rocm_family():
+    if os.environ.get("ROCM_SDK_TARGET_FAMILY"):
+        return
+    try:
+        import importlib.util
+
+        spec = importlib.util.find_spec("rocm_sdk")
+        if spec is None or not spec.submodule_search_locations:
+            return
+        info_path = os.path.join(list(spec.submodule_search_locations)[0], "_dist_info.py")
+        if not os.path.isfile(info_path):
+            return
+        # Load only the small data file (stdlib imports), not the rocm_sdk package itself.
+        info_spec = importlib.util.spec_from_file_location("_mirai_rocm_dist_info", info_path)
+        info = importlib.util.module_from_spec(info_spec)
+        info_spec.loader.exec_module(info)
+        families = list(getattr(info, "AVAILABLE_TARGET_FAMILIES", []) or [])
+        if len(families) == 1:
+            os.environ["ROCM_SDK_TARGET_FAMILY"] = families[0]
+    except Exception:
+        pass
+
+
+_mirai_pin_rocm_family()
+
+# ---------------------------------------------------------------------------
 # PyTorch builds without torch.distributed (AMD's native Windows ROCm wheels).
 # ACE-Step's music models import vector_quantize_pytorch, which imports torch.distributed.nn,
 # which does `from torch.distributed import group, ReduceOp`. Without distributed support those
