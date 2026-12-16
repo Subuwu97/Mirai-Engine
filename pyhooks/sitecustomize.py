@@ -371,11 +371,119 @@ if os.environ.get("MIRAI_ACE_FIXES") == "1":
         cls.__post_init__ = __post_init__
         print(f"[mirai] Style training: {workers} data-loader worker process(es)" + (" (saves RAM on Windows)" if workers == 0 else ""), flush=True)
 
+    def _nan_trace(mod):
+        # Finds where training first produces NaN/inf: every layer's output during the forward pass,
+        # and every trainable weight's gradient during the backward pass. Checks are queued on the GPU
+        # and read once per step, so training slows only a little. Reports the first culprit once.
+        # MIRAI_NAN_TRACE=0 turns it off.
+        if os.environ.get("MIRAI_NAN_TRACE", "1") == "0":
+            return
+        import torch
+
+        def _first_tensor(x):
+            if torch.is_tensor(x):
+                return x
+            if isinstance(x, (list, tuple)):
+                for y in x:
+                    t = _first_tensor(y)
+                    if t is not None:
+                        return t
+            if isinstance(x, dict):
+                for y in x.values():
+                    t = _first_tensor(y)
+                    if t is not None:
+                        return t
+            return None
+
+        def _all_finite(x):
+            flags = []
+            for y in (x if isinstance(x, (list, tuple)) else (x,)):
+                if torch.is_tensor(y) and y.is_floating_point() and y.numel():
+                    flags.append(torch.isfinite(y).all())
+            return torch.stack(flags).all() if flags else None
+
+        def _install(self):
+            state = {"step": 0, "reported_fwd": False, "reported_bwd": False, "flags": []}
+            self._mirai_nan = state
+            decoder = getattr(getattr(self, "model", None), "decoder", None)
+            if decoder is None:
+                return
+            def make_hook(name, cls):
+                def hook(module, inputs, output):
+                    if state["reported_fwd"] or len(state["flags"]) > 50000:
+                        return
+                    out_t = _first_tensor(output)
+                    if out_t is None or not out_t.is_floating_point():
+                        return
+                    out_ok = torch.isfinite(out_t).all()
+                    in_ok = _all_finite(inputs)
+                    state["flags"].append((name, cls, str(out_t.dtype).replace("torch.", ""), tuple(out_t.shape), out_ok, in_ok))
+                return hook
+            n = 0
+            for name, module in decoder.named_modules():
+                module.register_forward_hook(make_hook(name or "decoder", type(module).__name__))
+                n += 1
+            names = {id(p): nm for nm, p in decoder.named_parameters()}
+            def make_grad_hook(pname):
+                def ghook(grad):
+                    if not state["reported_bwd"] and not bool(torch.isfinite(grad).all()):
+                        state["reported_bwd"] = True
+                        g = grad.float()
+                        print(f"[mirai] NaN trace: first bad GRADIENT at step {state['step']} in {pname} "
+                              f"(dtype {str(grad.dtype).replace('torch.', '')}, nan {int(torch.isnan(g).sum())}, inf {int(torch.isinf(g).sum())} of {g.numel()})", flush=True)
+                    return grad
+                return ghook
+            k = 0
+            for p in decoder.parameters():
+                if p.requires_grad:
+                    p.register_hook(make_grad_hook(names.get(id(p), "?")))
+                    k += 1
+            print(f"[mirai] NaN trace on: watching {n} layers and {k} trainable weights", flush=True)
+
+        def _check(self, loss):
+            state = self._mirai_nan
+            flags, state["flags"] = state["flags"], []
+            state["step"] += 1
+            if state["reported_fwd"] or not flags:
+                return
+            all_ok = bool(torch.stack([f[4] for f in flags]).all())
+            if all_ok:
+                return
+            for name, cls, dt, shape, out_ok, in_ok in flags:
+                if not bool(out_ok):
+                    state["reported_fwd"] = True
+                    inputs = "were already bad" if in_ok is not None and not bool(in_ok) else "were fine"
+                    print(f"[mirai] NaN trace: first bad OUTPUT at step {state['step']} in {name} ({cls}, {dt}, shape {shape}); its inputs {inputs}", flush=True)
+                    break
+
+        for cls_name in ("PreprocessedLoRAModule", "PreprocessedLoKRModule"):
+            cls = getattr(mod, cls_name, None)
+            orig = getattr(cls, "training_step", None) if cls is not None else None
+            if orig is None:
+                continue
+
+            def training_step(self, batch, *a, _orig=orig, **k):
+                if not hasattr(self, "_mirai_nan"):
+                    try:
+                        _install(self)
+                    except Exception as exc:
+                        self._mirai_nan = {"step": 0, "reported_fwd": True, "reported_bwd": True, "flags": []}
+                        print(f"[mirai] NaN trace could not start: {exc}", flush=True)
+                loss = _orig(self, batch, *a, **k)
+                try:
+                    _check(self, loss)
+                except Exception as exc:
+                    print(f"[mirai] NaN trace check failed: {exc}", flush=True)
+                return loss
+
+            cls.training_step = training_step
+
     _POST_IMPORT = {
         "acestep.training.dataset_builder_modules.preprocess_context": _fix_context_latents,
         "fastapi.encoders": _fix_json,
     }
     _POST_IMPORT["acestep.training.configs"] = _lean_training_workers
+    _POST_IMPORT["acestep.training.trainer"] = _nan_trace
     if os.environ.get("MIRAI_LEAN_LOAD", "1") != "0":
         _POST_IMPORT["acestep.llm_inference"] = _lean_planner
     if os.environ.get("MIRAI_INT8") == "on":

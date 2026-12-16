@@ -15,7 +15,7 @@ import { localRequest } from './lib/localrequest.js';
 import { fitEstimate, fitAdvice, bestSetup, describeSetup, plannerSize, defaultTakes, coverArtFits, COVER_ART_GB } from './lib/fit.js';
 import { VIDEO_MODEL, QUALITIES, clipRequest, pickTier, estimates as videoEstimates, recordTiming, shouldPauseMusic } from './lib/video.js';
 
-const VERSION = '0.12.6';
+const VERSION = '0.12.7';
 const IS_WIN = process.platform === 'win32';
 // WSL2 on Windows: the GPU appears as /dev/dxg (no /dev/kfd, no /sys/class/drm cards)
 const IS_WSL = process.platform === 'linux' && (fs.existsSync('/dev/dxg') || /microsoft/i.test((() => { try { return fs.readFileSync('/proc/version', 'utf8'); } catch { return ''; } })()));
@@ -1807,6 +1807,13 @@ function modelDiedReason(fromSeq, err) {
 /** Loss became NaN: switch on the next fix and say what to do. */
 function nanAdvice() {
   const amd = state.installedBackend === 'amd';
+  // The Python hook's NaN trace names the layer (forward) or weight (backward) that went bad first.
+  const trace = logs.slice(-3000).filter((l) => /\[mirai\] NaN trace: first bad/.test(l.text)).slice(-2)
+    .map((l) => l.text.replace(/^\[mirai\] NaN trace: /, '').trim());
+  if (trace.length) {
+    log('manager', `⚠ Training loss became NaN. Where it started: ${trace.join(' | ')}`);
+    return `Training broke: the GPU produced invalid numbers (NaN). The engine traced where it started: ${trace.join('; ')}. The engine log has the details.`;
+  }
   const attnAuto = (state.env.MIRAI_ATTN || 'auto') === 'auto';
   if (attnAuto && !state.attnSafeAuto) {
     state.attnSafeAuto = true; saveState();
@@ -1901,6 +1908,12 @@ async function runTraining(j) {
 
     set({ status: 'preprocessing', stage: 'Encoding audio for training', progress: 0.05 });
     const preLogFrom = logSeq;
+    // ACE-Step names the prepared files at random, so files from earlier attempts would pile up next
+    // to this run's (and inflate the count below). Start from an empty folder.
+    try {
+      const tdir = path.join(dir, 'tensors');
+      for (const n of fs.readdirSync(tdir)) if (/\.(pt|safetensors|npz)$/i.test(n) || n === 'manifest.json') fs.rmSync(path.join(tdir, n), { force: true });
+    } catch { /* no folder yet */ }
     const pre = await aceApi('POST', '/v1/dataset/preprocess_async', { output_dir: path.join(dir, 'tensors'), skip_existing: false });
     if (!pre.task_id) throw new Error(pre.message || 'Preprocessing did not start');
     for (;;) {
