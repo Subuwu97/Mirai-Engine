@@ -579,12 +579,45 @@ if os.environ.get("MIRAI_ACE_FIXES") == "1":
 
             cls.training_step = training_step
 
+    def _bf16_frozen_base(mod):
+        # With "bf16-mixed" precision (its default on any GPU) ACE-Step converts the whole decoder to
+        # float32 before training. Only the LoRA weights are trained, so that doubles the frozen model:
+        # XL's decoder went from 7.8 GB to 15.5 GB and training overflowed a 24 GB card (Windows paged
+        # about 9 GB of GPU memory into RAM and no step finished). Training runs under bf16 autocast
+        # anyway, so keep the frozen weights in bfloat16 and only the trainable ones in float32 (ACE-Step's
+        # own fixup right after does that part). MIRAI_TRAIN_BASE_DTYPE=float32 keeps ACE-Step's way.
+        if os.environ.get("MIRAI_TRAIN_BASE_DTYPE", "bfloat16").lower() in ("float32", "fp32"):
+            return
+        orig = getattr(mod, "_ensure_trainable_params_fp32", None)
+        if orig is None:
+            return
+        import torch
+
+        def _ensure_trainable_params_fp32(module, *a, **k):
+            moved = 0
+            try:
+                with torch.no_grad():
+                    for p in module.parameters():
+                        if (not p.requires_grad and p.is_floating_point() and p.dtype == torch.float32
+                                and p.device.type in ("cuda", "xpu")):
+                            p.data = p.data.to(torch.bfloat16)
+                            moved += p.numel() * 2
+                if moved:
+                    if torch.cuda.is_available():
+                        torch.cuda.empty_cache()
+                    print(f"[mirai] Style training: frozen model weights kept in bfloat16 (saves {moved / 1024 ** 3:.1f} GB of GPU memory); trained weights stay float32", flush=True)
+            except Exception as exc:
+                print(f"[mirai] Couldn't keep the frozen weights in bfloat16: {exc}", flush=True)
+            return orig(module, *a, **k)
+
+        mod._ensure_trainable_params_fp32 = _ensure_trainable_params_fp32
+
     _POST_IMPORT = {
         "acestep.training.dataset_builder_modules.preprocess_context": _fix_context_latents,
         "fastapi.encoders": _fix_json,
     }
     _POST_IMPORT["acestep.training.configs"] = _lean_training_workers
-    _POST_IMPORT["acestep.training.trainer"] = lambda m: (_nan_trace(m), _train_memory_report(m))
+    _POST_IMPORT["acestep.training.trainer"] = lambda m: (_bf16_frozen_base(m), _nan_trace(m), _train_memory_report(m))
     _POST_IMPORT["acestep.api.train_api_runtime"] = _serialize_model_moves
     if os.environ.get("MIRAI_LEAN_LOAD", "1") != "0":
         _POST_IMPORT["acestep.llm_inference"] = _lean_planner
