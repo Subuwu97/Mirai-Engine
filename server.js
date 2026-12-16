@@ -12,10 +12,11 @@ import { fileURLToPath } from 'node:url';
 import { parseWindowsRocmWheels } from './lib/winrocm.js';
 import { WIN_GPU_SCRIPT, parseWindowsGpus, windowsGpuInfo } from './lib/wingpu.js';
 import { localRequest } from './lib/localrequest.js';
+import { adapterDir } from './lib/adapter.js';
 import { fitEstimate, fitAdvice, bestSetup, describeSetup, plannerSize, defaultTakes, coverArtFits, COVER_ART_GB } from './lib/fit.js';
 import { VIDEO_MODEL, QUALITIES, clipRequest, pickTier, estimates as videoEstimates, recordTiming, shouldPauseMusic } from './lib/video.js';
 
-const VERSION = '0.12.14';
+const VERSION = '0.12.15';
 const IS_WIN = process.platform === 'win32';
 // WSL2 on Windows: the GPU appears as /dev/dxg (no /dev/kfd, no /sys/class/drm cards)
 const IS_WSL = process.platform === 'linux' && (fs.existsSync('/dev/dxg') || /microsoft/i.test((() => { try { return fs.readFileSync('/proc/version', 'utf8'); } catch { return ''; } })()));
@@ -1714,6 +1715,8 @@ const AUDIO_EXT = new Set(['.wav', '.mp3', '.flac', '.ogg', '.opus']);
 let trainJobs = [];
 try { trainJobs = JSON.parse(fs.readFileSync(TRAIN_FILE, 'utf8')); } catch { /* none yet */ }
 for (const j of trainJobs) if (['queued', 'scanning', 'preprocessing', 'training'].includes(j.status)) { j.status = 'failed'; j.error = 'The engine restarted during training. Start it again'; }
+// Styles finished before 0.12.15 point at lora/final; the adapter files are in lora/final/adapter.
+for (const j of trainJobs) if (j.status === 'done' && j.loraPath) { try { j.loraPath = adapterDir(j.loraPath); } catch { /* keep it */ } }
 const saveTrain = () => { try { fs.writeFileSync(TRAIN_FILE, JSON.stringify(trainJobs, null, 1)); } catch (e) { log('manager', `Couldn't save training state: ${e.message}`); } };
 const jobDir = (j) => path.join(STYLES_DIR, j.id);
 const trainView = (j) => ({
@@ -2006,6 +2009,7 @@ async function runTraining(j) {
       lora = all[0];
     }
     if (!lora) throw new Error('Training finished but no LoRA was saved');
+    lora = adapterDir(lora); // ACE-Step saves the adapter files in an adapter/ subfolder
     // Free the disk: the encoded tensors are only needed for training.
     fs.rm(path.join(dir, 'tensors'), { recursive: true, force: true }, () => {});
     set({ status: 'done', stage: 'Ready', progress: 1, loraPath: lora, finishedAt: Date.now() });
