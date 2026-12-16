@@ -11,10 +11,11 @@ import { randomBytes, timingSafeEqual, scryptSync, createHash } from 'node:crypt
 import { fileURLToPath } from 'node:url';
 import { parseWindowsRocmWheels } from './lib/winrocm.js';
 import { WIN_GPU_SCRIPT, parseWindowsGpus, windowsGpuInfo } from './lib/wingpu.js';
+import { localRequest } from './lib/localrequest.js';
 import { fitEstimate, fitAdvice, bestSetup, describeSetup, plannerSize, defaultTakes, coverArtFits, COVER_ART_GB } from './lib/fit.js';
 import { VIDEO_MODEL, QUALITIES, clipRequest, pickTier, estimates as videoEstimates, recordTiming, shouldPauseMusic } from './lib/video.js';
 
-const VERSION = '0.12.3';
+const VERSION = '0.12.4';
 const IS_WIN = process.platform === 'win32';
 // WSL2 on Windows: the GPU appears as /dev/dxg (no /dev/kfd, no /sys/class/drm cards)
 const IS_WSL = process.platform === 'linux' && (fs.existsSync('/dev/dxg') || /microsoft/i.test((() => { try { return fs.readFileSync('/proc/version', 'utf8'); } catch { return ''; } })()));
@@ -1731,9 +1732,9 @@ async function aceApi(method, p, body, timeoutMs = 120_000) {
   const from = logSeq;
   let res;
   try {
-    res = await fetch(`http://127.0.0.1:${portOf(procs.api)}${p}`, {
-      method, headers: { 'Content-Type': 'application/json', ...(key ? { Authorization: `Bearer ${key}` } : {}) },
-      body: body ? JSON.stringify(body) : undefined, signal: AbortSignal.timeout(timeoutMs),
+    res = await localRequest(portOf(procs.api), method, p, {
+      headers: { 'Content-Type': 'application/json', ...(key ? { Authorization: `Bearer ${key}` } : {}) },
+      body: body ? JSON.stringify(body) : undefined, timeoutMs,
     });
   } catch (err) {
     if (err?.name === 'TimeoutError' && procs.api.child) {
@@ -1741,9 +1742,14 @@ async function aceApi(method, p, body, timeoutMs = 120_000) {
     }
     // The model process usually died: give the exit reason a moment to arrive, then explain it.
     await new Promise((r) => setTimeout(r, 2500));
+    if (procs.api.child && procs.api.status !== 'stopped') {
+      // Still running: the connection broke, the model didn't stop. Don't blame the last log line.
+      throw new Error(`Lost the connection to ACE-Step while it was working on ${p} (${err?.code || err?.message || err}). The model is still running; try again, and see the engine log if it keeps happening.`);
+    }
     throw new Error(modelDiedReason(from, err));
   }
-  const data = await res.json().catch(() => ({}));
+  let data = {};
+  try { data = JSON.parse(res.text); } catch { /* not JSON */ }
   if (!res.ok || (data.code && data.code !== 200)) throw new Error(data.error || data.detail || `ACE-Step ${p} answered HTTP ${res.status}`);
   return data.data ?? data;
 }
