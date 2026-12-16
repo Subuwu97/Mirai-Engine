@@ -478,23 +478,24 @@ if os.environ.get("MIRAI_ACE_FIXES") == "1":
 
             cls.training_step = training_step
 
-    def _keep_parts_on_gpu(mod):
-        # ACE-Step's preprocessing moves the decoder (about 10 GB for XL) to system RAM and moves it back
-        # in a background thread *after* it has already reported "completed". The engine then starts
-        # training at once, and the training route moves the same decoder too: two threads copying it
-        # at the same time crashed amdhip64_7.dll (access violation) every run once models loaded fast
-        # from an SSD. On Windows, leave the decoder on the GPU during preprocessing, so there is nothing
-        # to move back (decoder_moved stays False for restore()); that also keeps 10 GB out of RAM.
-        # The smaller parts (VAE, text encoder, model encoder) are still moved off for training, as
-        # ACE-Step intends: keeping them on the GPU too overfilled a 24 GB card, Windows paged GPU memory
-        # into RAM and training crawled. Each move now waits for pending GPU work and frees the cache.
-        # MIRAI_TRAIN_KEEP_ON_GPU=0 restores ACE-Step's behaviour; =1 applies this on other systems too.
-        flag = os.environ.get("MIRAI_TRAIN_KEEP_ON_GPU", "")
-        if flag == "0" or (flag != "1" and sys.platform != "win32"):
+    def _serialize_model_moves(mod):
+        # ACE-Step's preprocessing moves the decoder (about 10 GB for XL) to system RAM to make room for
+        # the VAE, and moves it back in a background thread *after* it has already reported "completed".
+        # The engine then starts training at once, and the training route moves the same decoder: two
+        # threads copying it at the same time crashed amdhip64_7.dll (access violation) every run once
+        # the models loaded quickly from an SSD. Keeping the decoder on the GPU instead avoided the race
+        # but overfilled a 24 GB card during preprocessing, so training crawled.
+        # Fix: ACE-Step moves everything exactly as designed, but one lock makes the moves take turns,
+        # each after the GPU finishes pending work and followed by freeing cached GPU memory.
+        # MIRAI_SERIAL_MOVES=0 turns this off.
+        if os.environ.get("MIRAI_SERIAL_MOVES", "1") == "0":
             return
         cls = getattr(mod, "RuntimeComponentManager", None)
         if cls is None:
             return
+        import threading
+
+        lock = threading.RLock()
 
         def _sync():
             try:
@@ -513,30 +514,23 @@ if os.environ.get("MIRAI_ACE_FIXES") == "1":
             except Exception:
                 pass
 
-        said = {"done": False}
-
-        def keep_decoder(self, *a, **k):
-            _sync()
-            if not said["done"]:
-                said["done"] = True
-                print("[mirai] Style training: keeping the decoder on the GPU while preparing songs (moving it back raced with training start and crashed AMD's Windows runtime)", flush=True)
-
-        if hasattr(cls, "offload_decoder_to_cpu"):
-            cls.offload_decoder_to_cpu = keep_decoder
-
-        for name in ("offload_vae_to_cpu", "offload_text_encoder_to_cpu", "offload_model_encoder_to_cpu"):
+        names = ("move_decoder_to", "offload_decoder_to_cpu", "offload_vae_to_cpu",
+                 "offload_text_encoder_to_cpu", "offload_model_encoder_to_cpu", "restore")
+        for name in names:
             orig = getattr(cls, name, None)
             if orig is None:
                 continue
 
-            def careful(self, *a, _orig=orig, **k):
-                _sync()
-                try:
-                    return _orig(self, *a, **k)
-                finally:
-                    _free()
+            def serialized(self, *a, _orig=orig, **k):
+                with lock:
+                    _sync()
+                    try:
+                        return _orig(self, *a, **k)
+                    finally:
+                        _free()
 
-            setattr(cls, name, careful)
+            setattr(cls, name, serialized)
+        print("[mirai] Model moves for style training run one at a time (avoids a crash in AMD's Windows runtime)", flush=True)
 
     _POST_IMPORT = {
         "acestep.training.dataset_builder_modules.preprocess_context": _fix_context_latents,
@@ -544,7 +538,7 @@ if os.environ.get("MIRAI_ACE_FIXES") == "1":
     }
     _POST_IMPORT["acestep.training.configs"] = _lean_training_workers
     _POST_IMPORT["acestep.training.trainer"] = _nan_trace
-    _POST_IMPORT["acestep.api.train_api_runtime"] = _keep_parts_on_gpu
+    _POST_IMPORT["acestep.api.train_api_runtime"] = _serialize_model_moves
     if os.environ.get("MIRAI_LEAN_LOAD", "1") != "0":
         _POST_IMPORT["acestep.llm_inference"] = _lean_planner
     if os.environ.get("MIRAI_INT8") == "on":
