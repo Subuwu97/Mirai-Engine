@@ -479,7 +479,8 @@ if os.environ.get("MIRAI_ACE_FIXES") == "1":
             cls.training_step = training_step
 
     def _keep_parts_on_gpu(mod):
-        # When style training starts, ACE-Step moves the VAE, the text encoder and the model's encoder
+        # While preparing songs ACE-Step moves the decoder, and when training starts the VAE, the text encoder
+        # and the model's encoder,
         # from the GPU to system RAM (about 1.5 GB). On AMD's Windows runtime those GPU-to-RAM copies
         # crashed the process (access violation in amdhip64_7.dll) in 3 of 5 runs, seconds into the
         # start. Training only uses the decoder and a 24 GB card has room for the rest, so on Windows
@@ -503,10 +504,15 @@ if os.environ.get("MIRAI_ACE_FIXES") == "1":
                     pass
                 if not said["done"]:
                     said["done"] = True
-                    print("[mirai] Style training: keeping the VAE, text encoder and model encoder on the GPU (moving them crashes AMD's Windows runtime)", flush=True)
+                    print("[mirai] Style training: keeping the model on the GPU while preparing songs and training (moving it crashes AMD's Windows runtime)", flush=True)
             return skip
 
-        for name, what in (("offload_vae_to_cpu", "VAE"), ("offload_text_encoder_to_cpu", "text encoder"), ("offload_model_encoder_to_cpu", "model encoder")):
+        # Also the decoder (about 10 GB for XL) during preprocessing: ACE-Step marks preprocessing
+        # "completed" before its background thread has moved the decoder back to the GPU, so training
+        # started while that copy was still running and both threads moved the decoder at once. That
+        # race crashed amdhip64_7.dll every time once the models loaded quickly from an SSD. Left on
+        # the GPU, there is nothing to move back (decoder_moved stays False for restore()).
+        for name, what in (("offload_decoder_to_cpu", "decoder"), ("offload_vae_to_cpu", "VAE"), ("offload_text_encoder_to_cpu", "text encoder"), ("offload_model_encoder_to_cpu", "model encoder")):
             if hasattr(cls, name):
                 setattr(cls, name, make_skip(what))
 
