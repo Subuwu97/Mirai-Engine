@@ -13,10 +13,11 @@ import { parseWindowsRocmWheels } from './lib/winrocm.js';
 import { WIN_GPU_SCRIPT, parseWindowsGpus, windowsGpuInfo } from './lib/wingpu.js';
 import { localRequest } from './lib/localrequest.js';
 import { adapterDir } from './lib/adapter.js';
+import { parkNameOnlyCaptions, restoreParkedCaptions, saveGeneratedLabels } from './lib/captions.js';
 import { fitEstimate, fitAdvice, bestSetup, describeSetup, plannerSize, defaultTakes, coverArtFits, COVER_ART_GB } from './lib/fit.js';
 import { VIDEO_MODEL, QUALITIES, clipRequest, pickTier, estimates as videoEstimates, recordTiming, shouldPauseMusic } from './lib/video.js';
 
-const VERSION = '0.12.15';
+const VERSION = '0.13.0';
 const IS_WIN = process.platform === 'win32';
 // WSL2 on Windows: the GPU appears as /dev/dxg (no /dev/kfd, no /sys/class/drm cards)
 const IS_WSL = process.platform === 'linux' && (fs.existsSync('/dev/dxg') || /microsoft/i.test((() => { try { return fs.readFileSync('/proc/version', 'utf8'); } catch { return ''; } })()));
@@ -1721,7 +1722,7 @@ const saveTrain = () => { try { fs.writeFileSync(TRAIN_FILE, JSON.stringify(trai
 const jobDir = (j) => path.join(STYLES_DIR, j.id);
 const trainView = (j) => ({
   id: j.id, name: j.name, trigger: j.trigger, status: j.status, stage: j.stage, progress: j.progress ?? 0, epoch: j.epoch ?? 0, epochs: j.settings.epochs,
-  step: j.step ?? 0, loss: j.loss ?? null, lossHistory: j.lossHistory || [], eta: j.eta ?? null, error: j.error || null, loraPath: j.loraPath || null, files: j.files.map((f) => ({ name: f.name, uploaded: f.uploaded })),
+  step: j.step ?? 0, loss: j.loss ?? null, lossHistory: j.lossHistory || [], eta: j.eta ?? null, error: j.error || null, loraPath: j.loraPath || null, captions: j.captions || [], files: j.files.map((f) => ({ name: f.name, uploaded: f.uploaded })),
   settings: j.settings, createdAt: j.createdAt, startedAt: j.startedAt, finishedAt: j.finishedAt,
 });
 const activeTraining = () => trainJobs.find((j) => ['queued', 'scanning', 'preprocessing', 'training'].includes(j.status));
@@ -1888,14 +1889,30 @@ async function runTraining(j) {
       await stop(procs.api); procs.api.restarts = 0; await cleanStart(procs.api);
       await waitForApi();
     }
-    // ACE-Step loads the music model lazily on the first song; its training routes don't, so load it now.
+    // Songs that came without a description (uploads with no style text) carry only the style's name as
+    // their caption, so the style learned a label instead of a sound. Let ACE-Step's planner listen to
+    // those songs and describe them (caption, BPM, key, time signature; lyrics when none were sent).
+    const audioDir = path.join(dir, 'audio');
+    let parked = j.settings.autoCaption === false ? [] : parkNameOnlyCaptions(audioDir, [j.name, j.trigger]);
+    const planner = resolvePlanner().model || 'acestep-5Hz-lm-1.7B';
+    // ACE-Step loads the music model lazily on the first song; its training routes don't, so load it now
+    // (with the planner too when songs need describing).
     const health = await aceApi('GET', '/health').catch(() => ({}));
-    if (!health.models_initialized) {
+    if (!health.models_initialized || (parked.length && !health.llm_initialized)) {
       set({ status: 'scanning', stage: 'Loading the music model', progress: 0.01, startedAt: Date.now(), error: null });
       log('manager', `Style “${j.name}”: loading the music model first (ACE-Step loads it on first use)…`);
       const loadFrom = Date.now();
       const tick = setInterval(() => set({ stage: `Loading the music model (${Math.round((Date.now() - loadFrom) / 60_000)} min so far)` }), 60_000);
-      try { await aceApi('POST', '/v1/init', { model: primaryModel(), init_llm: false }, TRAIN_WAIT.init); }
+      const withPlanner = parked.length > 0;
+      try {
+        await aceApi('POST', '/v1/init', { model: primaryModel(), init_llm: withPlanner, ...(withPlanner ? { lm_model_path: planner } : {}) }, TRAIN_WAIT.init);
+      } catch (err) {
+        if (!withPlanner) throw err;
+        // No planner (it didn't fit or won't load): train on the captions as they came.
+        log('manager', `Style “${j.name}”: couldn't load the planner to describe the songs (${err.message}); training with the captions as sent`);
+        restoreParkedCaptions(parked); parked = [];
+        await aceApi('POST', '/v1/init', { model: primaryModel(), init_llm: false }, TRAIN_WAIT.init);
+      }
       finally { clearInterval(tick); }
       log('manager', `Style “${j.name}”: music model loaded in ${((Date.now() - loadFrom) / 60_000).toFixed(1)} min`);
     }
@@ -1908,6 +1925,41 @@ async function runTraining(j) {
     const labeled = (scan.samples || []).filter((x) => x.labeled !== false).length;
     log('manager', `Style “${j.name}”: ${scan.num_samples} sample(s), ${labeled} with captions`);
     if (j.stopRequested) throw Object.assign(new Error('Stopped'), { stopped: true });
+
+    if (parked.length) {
+      set({ status: 'scanning', stage: `Listening to ${parked.length} song(s) to describe them`, progress: 0.03 });
+      log('manager', `Style “${j.name}”: ${parked.length} song(s) came without a description; the planner (${planner}) is listening to them`);
+      try {
+        const al = await aceApi('POST', '/v1/dataset/auto_label_async', { only_unlabeled: true, skip_metas: false, format_lyrics: false, transcribe_lyrics: false }, TRAIN_WAIT.scan);
+        if (al.task_id) {
+          const until = Date.now() + TRAIN_WAIT.scan;
+          for (;;) {
+            await sleep(2000);
+            if (j.stopRequested) throw Object.assign(new Error('Stopped'), { stopped: true });
+            const st = await aceApi('GET', `/v1/dataset/auto_label_status/${al.task_id}`);
+            if (st.total) set({ stage: `Describing your songs (${st.current || 0}/${st.total})`, progress: 0.03 + 0.02 * ((st.current || 0) / st.total) });
+            if (st.status === 'completed') break;
+            if (st.status === 'failed') throw new Error(st.error || st.progress || 'labeling failed');
+            if (Date.now() > until) throw new Error('labeling took too long');
+          }
+        }
+        const ds = await aceApi('GET', '/v1/dataset/samples');
+        const saved = saveGeneratedLabels(audioDir, ds.samples, parked);
+        j.captions = saved;
+        for (const c of saved) log('manager', `Style “${j.name}”: ${c.file}: ${c.caption}${c.bpm ? ` · ${c.bpm} BPM` : ''}${c.keyscale ? ` · ${c.keyscale}` : ''}`);
+        if (saved.length < parked.length) log('manager', `Style “${j.name}”: ${parked.length - saved.length} song(s) couldn't be described; they train with the style's name as caption`);
+        restoreParkedCaptions(parked.filter((f) => !fs.existsSync(f)));
+      } catch (err) {
+        if (err.stopped) throw err;
+        log('manager', `Style “${j.name}”: describing the songs failed (${err.message}); training with the captions as sent`);
+        restoreParkedCaptions(parked);
+        await aceApi('POST', '/v1/dataset/scan', {
+          audio_dir: audioDir, dataset_name: `mirai_${j.id}`,
+          custom_tag: j.trigger, tag_position: 'prepend', all_instrumental: Boolean(j.settings.instrumental),
+        }, TRAIN_WAIT.scan);
+      }
+      saveTrain();
+    }
 
     set({ status: 'preprocessing', stage: 'Encoding audio for training', progress: 0.05 });
     const preLogFrom = logSeq;
