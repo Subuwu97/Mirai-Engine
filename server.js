@@ -16,8 +16,12 @@ import { adapterDir } from './lib/adapter.js';
 import { parkNameOnlyCaptions, restoreParkedCaptions, saveGeneratedLabels } from './lib/captions.js';
 import { fitEstimate, fitAdvice, bestSetup, describeSetup, plannerSize, defaultTakes, coverArtFits, COVER_ART_GB } from './lib/fit.js';
 import { VIDEO_MODEL, QUALITIES, clipRequest, pickTier, estimates as videoEstimates, recordTiming, shouldPauseMusic } from './lib/video.js';
+import { OLLAMA_PORT, WEBUI_PORT, WEBUI_PYTHON, ollamaAssets, ollamaBinRel, suggestions as llmSuggestions, modelGuide, cleanModelName, ollamaEnv, webuiEnv, shouldYield, pullLine } from './lib/llm.js';
+import { Readable, Transform } from 'node:stream';
+import { pipeline } from 'node:stream/promises';
+import zlib from 'node:zlib';
 
-const VERSION = '0.13.0';
+const VERSION = '0.14.0';
 const IS_WIN = process.platform === 'win32';
 // WSL2 on Windows: the GPU appears as /dev/dxg (no /dev/kfd, no /sys/class/drm cards)
 const IS_WSL = process.platform === 'linux' && (fs.existsSync('/dev/dxg') || /microsoft/i.test((() => { try { return fs.readFileSync('/proc/version', 'utf8'); } catch { return ''; } })()));
@@ -97,6 +101,11 @@ function loadState() {
     image: { enabled: true, model: 'cagliostrolab/animagine-xl-4.0', lowVram: 'auto', idleMinutes: 10, port: 8002, ...(s.image || {}) },
     // Animated music-video clips (Wan 2.2 TI2V-5B). Off until turned on: it's a large download and slow on small cards.
     video: { enabled: false, installed: false, model: VIDEO_MODEL, tier: 'auto', pauseMusic: 'auto', idleMinutes: 5, port: 8003, timings: {}, ...(s.video || {}) },
+    // Local chat/text models (Ollama), next to the music model. Off until Ollama is installed from the dashboard.
+    //  shareGpu: auto (the chat model gives the GPU back when the music setup needs it) | always | never
+    llm: { port: OLLAMA_PORT, network: false, keepMinutes: 5, contextLength: '', vulkan: 'auto', modelsDir: '', autoStart: true, shareGpu: 'auto', version: '', ...(s.llm || {}) },
+    // Open WebUI: a ChatGPT-style web app for the local models
+    webui: { installed: false, port: WEBUI_PORT, autoStart: true, signup: false, name: 'Mirai Chat', ...(s.webui || {}), secretKey: s.webui?.secretKey || randomBytes(32).toString('hex') },
   };
 }
 const state = loadState();
@@ -123,6 +132,9 @@ let logSeq = 0;
 function log(src, text) {
   for (const line of String(text).replace(/\r/g, '\n').split('\n')) {
     if (!line.trim()) continue;
+    // The engine checks Ollama and Open WebUI every few seconds; their access-log lines for those checks are noise.
+    if (src === 'llm' && /\[GIN\].*\|\s*(GET|HEAD)\s+"\/(api\/(version|ps|tags))?"/.test(line)) continue;
+    if (src === 'webui' && /"(GET|HEAD) \/health HTTP/.test(line)) continue;
     if (src === 'api' && /out of memory|OutOfMemoryError|HIP error: out of memory/i.test(line)) { lastOom = Date.now(); if (/total capacity/.test(line)) lastOomText = line; onGpuOom(); }
     if (src === 'api' && /AudioSaver\].*(failed|Failed)|ffmpeg executable not found/.test(line)) logs.push({ n: ++logSeq, t: Date.now(), src: 'manager', text: '⚠ ACE-Step couldn\'t save the audio file (see the line above). For MP3 it needs ffmpeg. The engine installs a private copy on the next model start, or run apt install ffmpeg.' });
     logs.push({ n: ++logSeq, t: Date.now(), src, text: line.slice(0, 2000) });
@@ -284,6 +296,9 @@ const envPython = () => (state.installedBackend === 'amd' ? rocmPython() : path.
 const IMAGE_SCRIPT = path.join(path.dirname(fileURLToPath(import.meta.url)), 'image_server.py');
 const VIDEO_SCRIPT = path.join(path.dirname(fileURLToPath(import.meta.url)), 'video_server.py');
 const VIDEO_DIR = path.join(DATA, 'video-clips');
+const OLLAMA_DIR = path.join(DATA, 'ollama');          // Ollama's portable package, downloaded by the engine
+const WEBUI_DIR = path.join(DATA, 'open-webui');       // Open WebUI's Python environment (venv/) and its data (data/)
+const llmModelsDir = () => path.resolve(state.llm.modelsDir || path.join(DATA, 'ollama-models'));
 // Tests: a clip server the test runs itself on state.video.port (nothing to install or spawn).
 const VIDEO_EXTERNAL = process.env.ENGINE_VIDEO_EXTERNAL === '1';
 const SELFTEST_SCRIPT = path.join(path.dirname(fileURLToPath(import.meta.url)), 'gpu_selftest.py');
@@ -711,11 +726,18 @@ const procs = {
   ui: { name: 'ui', args: ['run', 'acestep'], status: 'stopped', restarts: 0 },
   img: { name: 'img', args: [], status: 'stopped', restarts: 0 },
   vid: { name: 'vid', args: [], status: 'stopped', restarts: 0 },
+  // Not part of ACE-Step: they run without it and have their own folders under engine-data.
+  llm: { name: 'llm', args: [], status: 'stopped', restarts: 0, standalone: true },
+  webui: { name: 'webui', args: [], status: 'stopped', restarts: 0, standalone: true },
 };
-const portOf = (p) => (p.name === 'api' ? Number(state.env.ACESTEP_API_PORT || 8001) : p.name === 'img' ? Number(state.image.port) : p.name === 'vid' ? Number(state.video.port) : state.uiPort);
-const PROC_LABEL = { api: 'ACE-Step API', ui: 'ACE-Step web UI', img: 'the cover-art model', vid: 'the video-clip model' };
+const portOf = (p) => (p.name === 'api' ? Number(state.env.ACESTEP_API_PORT || 8001) : p.name === 'img' ? Number(state.image.port) : p.name === 'vid' ? Number(state.video.port)
+  : p.name === 'llm' ? Number(state.llm.port) || OLLAMA_PORT : p.name === 'webui' ? Number(state.webui.port) || WEBUI_PORT : state.uiPort);
+const PROC_LABEL = { api: 'ACE-Step API', ui: 'ACE-Step web UI', img: 'the cover-art model', vid: 'the video-clip model', llm: 'Ollama (chat models)', webui: 'Open WebUI' };
+const HEALTH_PATH = { ui: '/', llm: '/api/version', webui: '/health' };
 
 function launchCommand(p) {
+  if (p.name === 'llm') return { cmd: ollamaBin(), args: ['serve'] };
+  if (p.name === 'webui') return { cmd: webuiBin(), args: ['serve', '--host', '0.0.0.0', '--port', String(portOf(p))] };
   if (p.name === 'img') return { cmd: envPython(), args: [IMAGE_SCRIPT] };
   if (p.name === 'vid') return { cmd: envPython(), args: [VIDEO_SCRIPT] };
   if (state.installedBackend === 'amd') {
@@ -784,6 +806,13 @@ function onGpuOom() {
     return;
   }
   if (Date.now() - oomStepAt < 20_000) return; // one step per incident (the traceback is many lines)
+  // A chat model (Ollama) on the GPU: unload it before anything else. The next chat loads it again.
+  if (llmInfo.loaded.some((m) => m.vramMB > 0) && state.llm.shareGpu !== 'never') {
+    oomStepAt = Date.now();
+    log('manager', '⚠ The GPU ran out of memory while a chat model was loaded. Unloading the chat model; Mirai Music retries the song.');
+    llmUnload().catch(() => {});
+    return;
+  }
   // A loaded video-clip model (idle) holds GPU memory too: free it first.
   if (procs.vid.child && !videoBusy) {
     oomStepAt = Date.now();
@@ -821,6 +850,7 @@ let lastRamKill = 0;
 const cpuBudget = () => Math.max(1, Math.floor(os.cpus().length * (Number(process.env.ENGINE_CPU_SHARE) || 0.5)));
 
 function processEnv(p) {
+  if (p.standalone) return standaloneEnv(p);
   const env = { ...process.env, ...(state.installedBackend === 'amd' ? rocmEnv() : {}) };
   for (const k of [...Object.keys(state.env), ...DERIVED_ENV]) delete env[k];
   for (const [k, v] of Object.entries(state.env)) if (k.startsWith('MIRAI_') && v !== '') env[k] = v;
@@ -858,11 +888,14 @@ function processEnv(p) {
 }
 
 function start(p, { fromJob = false } = {}) {
-  if (!isInstalled()) throw httpError(400, 'ACE-Step is not installed yet — run Install first');
-  if (state.installedBackend !== effectiveBackend()) {
+  if (p.standalone) {
+    if (p.name === 'llm' && !ollamaBin()) throw httpError(400, 'Ollama is not installed yet. Click Install Ollama first');
+    if (p.name === 'webui' && !webuiInstalled()) throw httpError(400, 'Open WebUI is not installed yet. Click Install Open WebUI first');
+  } else if (!isInstalled()) throw httpError(400, 'ACE-Step is not installed yet — run Install first');
+  if (!p.standalone && state.installedBackend !== effectiveBackend()) {
     throw httpError(400, `ACE-Step is installed for ${state.installedBackend.toUpperCase()} but this machine needs ${effectiveBackend().toUpperCase()}. Click Reinstall first`);
   }
-  if (!fromJob && job?.status === 'running') throw httpError(409, `Wait for “${job.name}” to finish`);
+  if (!fromJob && !p.standalone && job?.status === 'running') throw httpError(409, `Wait for “${job.name}” to finish`);
   if (p.child) throw httpError(409, `${p.name} is already running`);
   const { cmd, args } = launchCommand(p);
   if (!cmd || !fs.existsSync(cmd) && !which(cmd)) throw httpError(400, 'Python environment not found. Run Install first');
@@ -874,7 +907,8 @@ function start(p, { fromJob = false } = {}) {
   log('manager', `Starting ${PROC_LABEL[p.name] || p.name} on port ${portOf(p)}…`);
   const childEnv = processEnv(p);
   if (p.name === 'api') p.keyUsed = childEnv.ACESTEP_API_KEY || '';
-  const child = spawn(cmd, args, { cwd: ACE_DIR, env: childEnv, detached: !IS_WIN, windowsHide: true });
+  const cwd = p.name === 'llm' ? OLLAMA_DIR : p.name === 'webui' ? WEBUI_DIR : ACE_DIR;
+  const child = spawn(cmd, args, { cwd, env: childEnv, detached: !IS_WIN, windowsHide: true });
   p.child = child;
   p.pid = child.pid;
   // If RAM runs out, let the kernel pick the model process instead of the engine, so the
@@ -914,7 +948,7 @@ function watchHealth(p) {
   clearInterval(p.healthTimer);
   p.healthTimer = setInterval(async () => {
     if (!p.child) return clearInterval(p.healthTimer);
-    const ok = await probe(`http://127.0.0.1:${portOf(p)}${p.name === 'ui' ? '/' : '/health'}`);
+    const ok = await probe(`http://127.0.0.1:${portOf(p)}${HEALTH_PATH[p.name] || '/health'}`);
     if (ok && p.status !== 'running') { p.status = 'running'; log('manager', `${p.name} is ready ✓`); }
     if (!ok && p.status === 'running') p.status = 'starting';
   }, 2000);
@@ -1134,6 +1168,7 @@ async function runVideoQueue() {
         await stop(procs.api);
       }
       if (procs.img.child) { log('manager', 'Stopping the cover-art model to make room for video clips'); await stop(procs.img); }
+      await llmYield('to make room for video clips', { force: true }).catch(() => {});
       if (j.status !== 'queued') continue; // cancelled while waiting
       videoWaiting = null;
       j.status = 'running';
@@ -1243,6 +1278,400 @@ async function handleVideo(req, url, res, send) {
   return false;
 }
 
+// ---------------------------------------------------------------------------
+// Local chat models (Ollama) and Open WebUI. Ollama is downloaded as its portable package into
+// engine-data/ollama (no installer, no root) and supervised like the music model. It listens on
+// 127.0.0.1; Mirai Music and other apps reach it through the engine (/llm/v1, OpenAI-style, with
+// the engine token). Open WebUI gets its own Python environment (uv) and talks to that Ollama.
+// The chat model shares the GPU with the music model: it gives the GPU back when the music model,
+// a style or video clips need it, and on cards where they don't fit together Ollama puts part of
+// the chat model in system RAM by itself.
+// ---------------------------------------------------------------------------
+const managedOllama = () => path.join(OLLAMA_DIR, ollamaBinRel());
+const ollamaBin = () => (fs.existsSync(managedOllama()) ? managedOllama() : which('ollama'));
+const webuiPython = () => path.join(WEBUI_DIR, 'venv', IS_WIN ? 'Scripts/python.exe' : 'bin/python');
+const webuiBin = () => path.join(WEBUI_DIR, 'venv', IS_WIN ? 'Scripts/open-webui.exe' : 'bin/open-webui');
+const webuiInstalled = () => fs.existsSync(webuiBin());
+const modelName = (n) => { try { return cleanModelName(n); } catch (e) { throw httpError(400, e.message); } };
+const llmUrl = () => `http://127.0.0.1:${portOf(procs.llm)}`;
+const llmInfo = { up: false, external: false, version: '', loaded: [], checkedAt: 0, busyWarned: 0 };
+const llmPulls = new Map(); // name → { name, status, percent, completed, total, error, startedAt, finishedAt }
+let llmJob = null;          // Ollama / Open WebUI installs run beside the music model's jobs, not in their way
+
+function standaloneEnv(p) {
+  const env = { ...process.env, PYTHONUNBUFFERED: '1' };
+  if (p.name === 'llm') {
+    Object.assign(env, ollamaEnv({ llm: state.llm, gpuMB: modelGpuMB(), vendor: effectiveBackend(), rocm: state.rocm, modelsDir: llmModelsDir(), isWsl: IS_WSL, isWin: IS_WIN }));
+  }
+  if (p.name === 'webui') {
+    for (const k of ['CUDA_VISIBLE_DEVICES', 'HIP_VISIBLE_DEVICES']) delete env[k];
+    Object.assign(env, webuiEnv({ webui: state.webui, ollamaUrl: llmUrl(), dataDir: path.join(WEBUI_DIR, 'data') }));
+    env.HF_HOME = path.join(WEBUI_DIR, 'hf-cache');
+    // Speech-to-text and some text-to-speech need ffmpeg on the PATH
+    if (fs.existsSync(FFMPEG_DIR)) env.PATH = [FFMPEG_DIR, env.PATH].filter(Boolean).join(path.delimiter);
+  }
+  return env;
+}
+
+async function runSideJob(name, steps) {
+  if (llmJob?.status === 'running') throw httpError(409, `${llmJob.name} is already running`);
+  llmJob = { name, status: 'running', step: '', startedAt: Date.now() };
+  (async () => {
+    try {
+      for (const [label, fn] of steps) { llmJob.step = label; log('manager', `▶ ${label}`); await fn(); }
+      llmJob.status = 'done';
+      log('manager', `✓ ${name} finished`);
+    } catch (err) {
+      llmJob.status = 'failed';
+      llmJob.error = `${llmJob.step}: ${err.message}`;
+      log('manager', `✕ ${name} failed: ${err.message}`);
+    } finally { llmJob.endedAt = Date.now(); }
+  })();
+  return llmJob;
+}
+
+/** Download `url` to `file`, logging progress every 10%. */
+async function download(url, file, label) {
+  const r = await fetch(url, { redirect: 'follow', signal: AbortSignal.timeout(2 * 60 * 60_000) });
+  if (!r.ok || !r.body) throw new Error(`Download of ${label} failed (HTTP ${r.status})`);
+  const total = Number(r.headers.get('content-length')) || 0;
+  let got = 0, step = 0;
+  const meter = new Transform({
+    transform(chunk, _enc, cb) {
+      got += chunk.length;
+      const pct = total ? Math.floor((got / total) * 10) : 0;
+      if (pct > step) { step = pct; log('install', `${label}: ${pct * 10}% of ${(total / 1e9).toFixed(2)} GB`); }
+      cb(null, chunk);
+    },
+  });
+  await pipeline(Readable.fromWeb(r.body), meter, fs.createWriteStream(file));
+  log('install', `${label}: downloaded ${(got / 1e9).toFixed(2)} GB`);
+}
+
+/** Unpack a .tar.zst (Linux) or .zip (Windows, with the tar that ships with Windows 10+) into `dest`. */
+async function unpack(file, kind, dest) {
+  if (kind === 'zip') {
+    // Windows' own tar (bsdtar) reads zip files; Git's GNU tar, if it comes first on the PATH, doesn't
+    const winTar = path.join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'tar.exe');
+    return run('install', fs.existsSync(winTar) ? winTar : 'tar', ['-xf', file, '-C', dest]);
+  }
+  if (typeof zlib.createZstdDecompress === 'function') {
+    // Node 22.15+ unpacks zstd itself, so the machine doesn't need the zstd tool
+    const tar = spawn('tar', ['-x', '-C', dest], { stdio: ['pipe', 'ignore', 'pipe'] });
+    let err = '';
+    tar.stderr.on('data', (d) => { err += d; });
+    const done = new Promise((resolve, reject) => { tar.on('error', reject); tar.on('close', (c) => (c === 0 ? resolve() : reject(new Error(`tar exited with code ${c}: ${err.trim().slice(-300)}`)))); });
+    // tar stops reading at the end-of-archive marker and may close its input before the padding after it
+    const fed = await pipeline(fs.createReadStream(file), zlib.createZstdDecompress(), tar.stdin).then(() => null, (e) => e);
+    await done;
+    if (fed && !['ERR_STREAM_PREMATURE_CLOSE', 'EPIPE'].includes(fed.code)) throw fed;
+    return;
+  }
+  try { await run('install', 'tar', ['--zstd', '-xf', file, '-C', dest]); }
+  catch (e) { throw new Error(`${e.message}. Unpacking needs zstd: install it (sudo apt install zstd) or use Node.js 22.15 or newer`); }
+}
+
+async function ollamaVersion(bin = ollamaBin()) {
+  if (!bin) return '';
+  return new Promise((resolve) => execFile(bin, ['--version'], { timeout: 20_000, windowsHide: true, env: { ...process.env, OLLAMA_HOST: `127.0.0.1:${portOf(procs.llm)}` } },
+    (_e, out, errOut) => resolve((`${out}\n${errOut}`.match(/version is\s+v?(\d+\.\d+\.\d+[\w.-]*)/) || [])[1] || '')));
+}
+
+function ollamaInstallSteps() {
+  const vendor = effectiveBackend();
+  const assets = ollamaAssets({ vendor });
+  let wasRunning = false;
+  const tmp = path.join(DATA, 'downloads');
+  return [
+    ['Stopping Ollama', async () => { wasRunning = Boolean(procs.llm.child); if (wasRunning) await stop(procs.llm); }],
+    ...assets.map((a) => [`Downloading ${a.name}`, async () => {
+      await fsp.mkdir(tmp, { recursive: true });
+      await download(a.url, path.join(tmp, a.name), a.name);
+    }]),
+    ['Unpacking Ollama', async () => {
+      // A new version replaces the old libraries completely (mixing them breaks GPU detection)
+      await fsp.rm(path.join(OLLAMA_DIR, 'lib'), { recursive: true, force: true });
+      await fsp.mkdir(OLLAMA_DIR, { recursive: true });
+      for (const a of assets) await unpack(path.join(tmp, a.name), a.kind, OLLAMA_DIR);
+      if (!fs.existsSync(managedOllama())) throw new Error(`The package didn't contain ${ollamaBinRel()}`);
+      if (!IS_WIN) await fsp.chmod(managedOllama(), 0o755).catch(() => {});
+    }],
+    ['Checking Ollama', async () => {
+      state.llm.version = await ollamaVersion(managedOllama());
+      if (!state.llm.version) throw new Error('Ollama was unpacked but doesn\'t run. Check the log');
+      saveState();
+      log('manager', `Ollama ${state.llm.version} installed in ${OLLAMA_DIR}${vendor === 'amd' ? ' (with AMD ROCm libraries)' : ''}. Models go to ${llmModelsDir()}`);
+    }],
+    ['Cleaning up', async () => { for (const a of assets) await fsp.rm(path.join(tmp, a.name), { force: true }); }],
+    ['Starting Ollama', async () => { if (wasRunning || state.llm.autoStart) { procs.llm.restarts = 0; await ensureLlm(); } }],
+  ];
+}
+
+function webuiInstallSteps() {
+  let wasRunning = false;
+  const py = webuiPython();
+  return [
+    ['Checking uv', ensureUv],
+    ['Stopping Open WebUI', async () => { wasRunning = Boolean(procs.webui.child); if (wasRunning) await stop(procs.webui); }],
+    [`Creating a Python ${WEBUI_PYTHON} environment`, async () => {
+      await fsp.mkdir(WEBUI_DIR, { recursive: true });
+      if (!fs.existsSync(py)) await runUv(['venv', '--python', WEBUI_PYTHON, path.join(WEBUI_DIR, 'venv')], { cwd: WEBUI_DIR });
+    }],
+    // Open WebUI only needs PyTorch for its small document-search models. The CPU build is a fraction
+    // of the size and never takes GPU memory from the music model.
+    ['Installing PyTorch (CPU build, for document search)', async () => {
+      await runUv(['pip', 'install', '--python', py, 'torch', '--index-url', 'https://download.pytorch.org/whl/cpu'], { cwd: WEBUI_DIR });
+    }],
+    ['Installing Open WebUI (a few minutes)', async () => {
+      // --upgrade-package, not --upgrade: only Open WebUI moves on, the CPU PyTorch stays
+      await runUv(['pip', 'install', '--python', py, '--upgrade-package', 'open-webui', 'open-webui'], { cwd: WEBUI_DIR });
+      if (!webuiInstalled()) throw new Error('open-webui installed but its program wasn\'t found');
+      state.webui.installed = true;
+      saveState();
+    }],
+    ['Starting Open WebUI', async () => { if (wasRunning || state.webui.autoStart) { procs.webui.restarts = 0; await ensureWebui(); } }],
+  ];
+}
+
+async function llmApi(method, p, body, timeoutMs = 10_000) {
+  const r = await fetch(llmUrl() + p, {
+    method, headers: body ? { 'Content-Type': 'application/json' } : {}, body: body ? JSON.stringify(body) : undefined, signal: AbortSignal.timeout(timeoutMs),
+  });
+  const text = await r.text();
+  let json = {};
+  try { json = text ? JSON.parse(text) : {}; } catch { json = { error: text.slice(0, 300) }; }
+  if (!r.ok) throw httpError(r.status >= 500 ? 502 : r.status, json.error || `Ollama returned ${r.status}`);
+  return json;
+}
+
+/** Is an Ollama answering on our port, and is it ours? Also refreshes which models are loaded. */
+async function llmCheck() {
+  try {
+    const v = await llmApi('GET', '/api/version', null, 2000);
+    const ps = await llmApi('GET', '/api/ps', null, 3000).catch(() => ({ models: [] }));
+    Object.assign(llmInfo, {
+      up: true, external: !procs.llm.child, version: v.version || '', checkedAt: Date.now(),
+      loaded: (ps.models || []).map((m) => ({ name: m.name || m.model, sizeMB: Math.round((m.size || 0) / 1048576), vramMB: Math.round((m.size_vram || 0) / 1048576), expiresAt: m.expires_at || null })),
+    });
+  } catch { Object.assign(llmInfo, { up: false, external: false, loaded: [], checkedAt: Date.now() }); }
+  // A chat model on the GPU while a style trains or clips are made can run them out of memory
+  const vram = llmInfo.loaded.reduce((a, m) => a + m.vramMB, 0);
+  if (vram && (activeTraining() || videoBusy) && Date.now() - llmInfo.busyWarned > 10 * 60_000) {
+    llmInfo.busyWarned = Date.now();
+    log('manager', `⚠ A chat model (${llmInfo.loaded.map((m) => m.name).join(', ')}) was loaded on the GPU while ${activeTraining() ? 'a style trains' : 'video clips are made'}. If that runs out of memory, wait with chats until it's done.`);
+  }
+  return llmInfo;
+}
+// Also notices an Ollama started outside the engine (a service, the desktop app) on the same port
+setInterval(() => { llmCheck(); }, 5000).unref();
+setTimeout(() => { llmCheck(); }, 500).unref();
+
+async function ensureLlm() {
+  if ((await llmCheck()).up) return;
+  if (!procs.llm.child) start(procs.llm, { fromJob: true });
+  const t0 = Date.now();
+  while (!(await llmCheck()).up) {
+    if (!procs.llm.child && !procs.llm.restartTimer) throw new Error(procs.llm.lastError ? `Ollama stopped: ${procs.llm.lastError}` : 'Ollama stopped. Check the engine log');
+    if (Date.now() - t0 > 90_000) throw new Error('Ollama didn\'t start. Check the engine log');
+    await sleep(1000);
+  }
+}
+
+async function ensureWebui() {
+  if (!procs.webui.child) {
+    if (!llmInfo.up && ollamaBin()) await ensureLlm().catch((e) => log('manager', `Open WebUI: Ollama isn't running (${e.message}); start it to chat`));
+    start(procs.webui, { fromJob: true });
+    log('manager', 'Open WebUI is starting. The first start sets up its database and downloads a small search model, so it can take a minute or two.');
+  }
+}
+
+/** Unload one chat model (or all of them) from memory. Ollama loads it again on the next chat. */
+async function llmUnload(name) {
+  const names = name ? [name] : (await llmCheck()).loaded.map((m) => m.name);
+  for (const n of names) {
+    try { await llmApi('POST', '/api/generate', { model: n, keep_alive: 0 }, 30_000); }
+    catch { await llmApi('POST', '/api/embed', { model: n, input: [], keep_alive: 0 }, 30_000).catch(() => {}); } // embedding-only models
+  }
+  if (names.length) await llmCheck();
+  return names;
+}
+
+/**
+ * Give the GPU back to the music model, a style or video clips. `force`: whatever fits (video clips,
+ * training and out-of-memory errors need all of it), unless sharing is set to Never.
+ */
+async function llmYield(why, { force = false } = {}) {
+  if (!llmInfo.up || state.llm.shareGpu === 'never') return false;
+  const loaded = (await llmCheck()).loaded;
+  const llmVramMB = loaded.reduce((a, m) => a + m.vramMB, 0);
+  const fit = currentFit();
+  if (!force && !shouldYield({ setting: state.llm.shareGpu, gpuMB: modelGpuMB(), musicNeedMB: Math.round((fit.needGB || 0) * 1024), llmVramMB })) return false;
+  if (!llmVramMB) return false;
+  log('manager', `Unloading the chat model (${loaded.map((m) => m.name).join(', ')}, ${(llmVramMB / 1024).toFixed(1)} GB of GPU memory) ${why}. The next chat loads it again.`);
+  await llmUnload().catch((e) => log('manager', `Couldn't unload the chat model: ${e.message}`));
+  return true;
+}
+
+async function llmPull(name) {
+  const cur = llmPulls.get(name);
+  if (cur && !cur.finishedAt) return cur;
+  const p = { name, status: 'starting', percent: null, completed: 0, total: 0, error: null, startedAt: Date.now() };
+  llmPulls.set(name, p);
+  (async () => {
+    try {
+      await ensureLlm();
+      log('manager', `Downloading chat model ${name}…`);
+      const r = await fetch(`${llmUrl()}/api/pull`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ model: name, stream: true }) });
+      if (!r.ok || !r.body) throw new Error((await r.text().catch(() => '')).slice(0, 300) || `Ollama returned ${r.status}`);
+      let buf = '', lastLog = 0;
+      for await (const chunk of r.body) {
+        buf += Buffer.from(chunk).toString('utf8');
+        let i;
+        while ((i = buf.indexOf('\n')) >= 0) {
+          const line = buf.slice(0, i).trim(); buf = buf.slice(i + 1);
+          if (!line) continue;
+          let obj; try { obj = JSON.parse(line); } catch { continue; }
+          const u = pullLine(obj);
+          if (u.error) throw new Error(u.error);
+          Object.assign(p, { status: u.status, ...(u.total ? { percent: u.percent, completed: u.completed, total: u.total } : {}) });
+          if (u.percent != null && (u.percent - lastLog >= 10 || u.percent === 100)) { lastLog = u.percent; log('llm', `${name}: ${u.status} ${u.percent}%`); }
+        }
+      }
+      if (p.status !== 'success') throw new Error(`The download stopped (${p.status || 'no answer'})`);
+      p.percent = 100;
+      log('manager', `✓ Chat model ${name} is ready`);
+    } catch (e) {
+      p.error = /file does not exist|not found/i.test(e.message) ? `${e.message}. Check the name on ollama.com/library` : e.message;
+      p.status = 'failed';
+      log('manager', `✕ Couldn't download ${name}: ${p.error}`);
+    } finally { p.finishedAt = Date.now(); }
+  })();
+  return p;
+}
+
+/** Forward /llm/v1/* (OpenAI-style) and /llm/api/* (Ollama's own API) to Ollama, streaming both ways. */
+function proxyLlm(req, res, url) {
+  const target = url.pathname.replace(/^\/llm/, '') + url.search;
+  const headers = { 'Content-Type': req.headers['content-type'] || 'application/json', Accept: req.headers.accept || '*/*' };
+  if (req.headers['content-length']) headers['Content-Length'] = req.headers['content-length'];
+  const up = http.request({ host: '127.0.0.1', port: portOf(procs.llm), method: req.method, path: target, headers }, (r) => {
+    res.writeHead(r.statusCode || 502, {
+      'Content-Type': r.headers['content-type'] || 'application/json', 'Access-Control-Allow-Origin': '*', 'Cache-Control': 'no-cache',
+      ...(r.headers['content-length'] ? { 'Content-Length': r.headers['content-length'] } : {}),
+    });
+    r.pipe(res);
+  });
+  up.on('error', () => {
+    if (res.headersSent) return res.destroy();
+    res.writeHead(503, { 'Content-Type': 'application/json', 'Access-Control-Allow-Origin': '*' });
+    res.end(JSON.stringify({ error: ollamaBin() ? 'Ollama isn\'t running. Start it on the engine dashboard (Chat models)' : 'Ollama isn\'t installed on the engine yet' }));
+  });
+  res.on('close', () => { if (!res.writableFinished) up.destroy(); }); // the app hung up: stop generating
+  req.pipe(up);
+}
+
+async function llmStatus() {
+  const vendor = effectiveBackend();
+  const mem = memoryInfo();
+  const gpuMB = modelGpuMB();
+  return {
+    ...procView(procs.llm),
+    installed: Boolean(ollamaBin()), managed: fs.existsSync(managedOllama()), binary: ollamaBin() || null,
+    version: llmInfo.version || state.llm.version || '', up: llmInfo.up, external: llmInfo.up && !procs.llm.child,
+    loaded: llmInfo.loaded, modelsDir: llmModelsDir(), vendor,
+    pulls: [...llmPulls.values()].filter((p) => !p.finishedAt || Date.now() - p.finishedAt < 10 * 60_000),
+    job: llmJob,
+    gpuMB, ramMB: mem.totalMB,
+    webui: { ...procView(procs.webui), installed: webuiInstalled() },
+  };
+}
+
+async function handleLlm(req, url, res, send) {
+  const p = url.pathname;
+  if (p.startsWith('/llm/v1/') || p.startsWith('/llm/api/')) { proxyLlm(req, res, url); return true; }
+  const routesLlm = {
+    'GET /llm/status': () => llmStatus(),
+    'POST /llm/install': () => runSideJob(fs.existsSync(managedOllama()) ? 'Update Ollama' : 'Install Ollama', ollamaInstallSteps()),
+    'POST /llm/start': async () => {
+      if ((await llmCheck()).up && !procs.llm.child) throw httpError(409, `Another Ollama is already running on port ${portOf(procs.llm)} (perhaps installed as a service). The engine uses that one as it is`);
+      await cleanStart(procs.llm); return procView(procs.llm);
+    },
+    'POST /llm/stop': async () => { await stop(procs.llm); await llmCheck(); return procView(procs.llm); },
+    'POST /llm/restart': async () => { await stop(procs.llm); procs.llm.restarts = 0; await cleanStart(procs.llm); return procView(procs.llm); },
+    'GET /llm/models': async () => {
+      const gpuMB = modelGpuMB();
+      const fit = currentFit();
+      // Room the music setup leaves on the card while the music model runs
+      const freeMB = procs.api.child && gpuMB ? Math.max(0, Math.round(gpuMB * 0.9 - (fit.needGB || 0) * 1024)) : null;
+      const sugg = llmSuggestions({ gpuMB, freeMB, ramMB: memoryInfo().totalMB });
+      await llmCheck();
+      if (!llmInfo.up) return { up: false, models: [], loaded: [], suggestions: sugg };
+      const tags = await llmApi('GET', '/api/tags');
+      return {
+        up: true, loaded: llmInfo.loaded, suggestions: sugg, freeMB,
+        models: (tags.models || []).map((m) => ({
+          name: m.name || m.model, sizeMB: Math.round((m.size || 0) / 1048576), modifiedAt: m.modified_at,
+          params: m.details?.parameter_size || '', quant: m.details?.quantization_level || '', family: m.details?.family || '',
+        })),
+      };
+    },
+    // What to install for each kind of job (chat, coding, pictures, video…), judged for this machine
+    'GET /llm/guide': async () => {
+      const gpuMB = modelGpuMB();
+      const ramMB = memoryInfo().totalMB;
+      const fit = currentFit();
+      const freeMB = procs.api.child && gpuMB ? Math.max(0, Math.round(gpuMB * 0.9 - (fit.needGB || 0) * 1024)) : null;
+      const vs = videoStatus();
+      const fitOverride = (c) => {
+        // The cover-art model has a low-VRAM mode (one part on the GPU at a time) for 6–14 GB cards
+        if (c.runs === 'image') return !gpuMB ? 'too-big' : gpuMB >= 10 * 1024 ? 'gpu' : gpuMB >= 6 * 1024 ? 'split' : 'too-big';
+        if (c.runs === 'video') return !gpuMB || !vs.ramOk || vs.qualities?.fast?.fits === false ? 'too-big' : vs.tier === 'low' ? 'split' : 'gpu';
+        return null;
+      };
+      await llmCheck();
+      const have = new Set();
+      if (llmInfo.up) for (const m of (await llmApi('GET', '/api/tags').catch(() => ({ models: [] }))).models || []) have.add(m.name || m.model);
+      const pulling = new Map([...llmPulls.values()].filter((p) => !p.finishedAt).map((p) => [p.name, p.percent]));
+      const categories = modelGuide({ gpuMB, freeMB, ramMB, fitOverride }).map((c) => ({
+        ...c,
+        models: c.models.map((m) => ({
+          ...m,
+          installed: c.runs === 'ollama' ? have.has(m.name) || (!m.name.includes(':') && have.has(`${m.name}:latest`))
+            : c.runs === 'image' ? state.image.enabled && state.image.model === m.name : vs.enabled && vs.installed,
+          pulling: pulling.has(m.name) ? pulling.get(m.name) ?? 0 : null,
+        })),
+      }));
+      return {
+        categories, gpuMB, ramMB, freeMB, vendor: effectiveBackend(),
+        ollama: { installed: Boolean(ollamaBin()), up: llmInfo.up },
+        aceInstalled: isInstalled(), // pictures and video run in ACE-Step's Python environment
+        video: { tier: vs.tier, ramOk: vs.ramOk, ramNeedGB: vs.ramNeedGB },
+      };
+    },
+    'POST /llm/pull': async () => { const body = await readJson(req); return llmPull(modelName(body.name)); },
+    'POST /llm/delete': async () => {
+      const name = modelName((await readJson(req)).name);
+      await ensureLlm();
+      await llmApi('DELETE', '/api/delete', { model: name }, 60_000);
+      log('manager', `Deleted chat model ${name}`);
+      return { ok: true };
+    },
+    'POST /llm/unload': async () => {
+      const body = await readJson(req).catch(() => ({}));
+      const names = await llmUnload(body.name ? modelName(body.name) : undefined);
+      return { unloaded: names };
+    },
+    'POST /webui/install': () => runSideJob(webuiInstalled() ? 'Update Open WebUI' : 'Install Open WebUI', webuiInstallSteps()),
+    'POST /webui/start': async () => { await ensureWebui(); return procView(procs.webui); },
+    'POST /webui/stop': async () => { await stop(procs.webui); return procView(procs.webui); },
+    'POST /webui/restart': async () => { await stop(procs.webui); procs.webui.restarts = 0; await ensureWebui(); return procView(procs.webui); },
+  };
+  const h = routesLlm[`${req.method} ${p}`];
+  if (!h) return false;
+  send(200, await h());
+  return true;
+}
+
 function stop(p) {
   p.wanted = false;
   clearTimeout(p.restartTimer);
@@ -1294,8 +1723,21 @@ function leftoverModelProcs(table = procTable()) {
   const aceReal = (() => { try { return fs.realpathSync(ACE_DIR); } catch { return ACE_DIR; } })();
   return table.filter((t) => !isOurs(t) && (
     /acestep[-_]api|acestep\.api|acestep_v15_pipeline|image_server\.py|video_server\.py|acestep\/api_server/.test(t.cmd) ||
+    t.cmd.startsWith(OLLAMA_DIR + path.sep) || t.cmd.startsWith(path.join(WEBUI_DIR, 'venv') + path.sep) ||
     ((t.cwd === ACE_DIR || t.cwd === aceReal) && /python|uv\b/.test(t.cmd))
   ));
+}
+
+/** Ollama / Open WebUI left running by an engine that was killed: they hold the port (and Ollama the GPU). */
+async function freeOrphans(p) {
+  if (process.platform !== 'linux') return;
+  const dir = p.name === 'llm' ? OLLAMA_DIR : path.join(WEBUI_DIR, 'venv');
+  const left = leftoverModelProcs().filter((t) => t.cmd.startsWith(dir + path.sep));
+  for (const t of left) { try { process.kill(t.pid, 'SIGKILL'); } catch { /* gone */ } }
+  if (left.length) {
+    log('manager', `Stopped ${left.length} leftover ${PROC_LABEL[p.name]} process(es) from an earlier run (pid ${left.map((t) => t.pid).join(', ')})`);
+    await sleep(1000);
+  }
 }
 
 async function freeGpu(why = 'before starting') {
@@ -1449,7 +1891,9 @@ async function cleanStart(p) {
         `Faster: ${fitTips(fit).join('; ')}.`);
     }
   }
-  if (!p.child) await freeGpu();
+  if (!p.child && p.name === 'api') await llmYield('so the music model fits on the GPU').catch(() => {});
+  if (!p.child && p.standalone) await freeOrphans(p);
+  else if (!p.child) await freeGpu();
   if (!p.child && p.name === 'api') await ensureFfmpeg();
   start(p);
 }
@@ -1874,6 +2318,7 @@ async function runTraining(j) {
     // Training needs the whole GPU: unload the cover-art model and stop leftover model processes from earlier runs.
     if (procs.img.child) { log('manager', `Style “${j.name}”: stopping the cover-art model to free GPU memory for training`); await stop(procs.img); }
     if (procs.vid.child && !videoQueue.some((x) => x.status === 'running')) { log('manager', `Style “${j.name}”: stopping the video-clip model to free GPU memory for training`); await stop(procs.vid); }
+    await llmYield(`to free GPU memory for training “${j.name}”`, { force: true }).catch(() => {});
     const left = leftoverModelProcs();
     if (left.length) {
       for (const t of left) { try { process.kill(t.pid, 'SIGKILL'); } catch { /* gone */ } }
@@ -2224,7 +2669,7 @@ function ramGuard() {
   const m = memoryInfo();
   const floor = Number(process.env.ENGINE_RAM_FLOOR_MB) || Math.max(1024, Math.round(m.totalMB * 0.06)); // keep at least ~6% (min 1 GB) free for the system
   if (m.availableMB >= floor) return;
-  const running = [procs.api, procs.img, procs.vid, procs.ui].filter((p) => p.child);
+  const running = [procs.api, procs.img, procs.vid, procs.ui, procs.llm].filter((p) => p.child);
   if (!running.length || Date.now() - ramGuardAt < 15_000) return;
   ramGuardAt = Date.now(); lastRamKill = Date.now();
   log('manager', `⚠ Server RAM almost full (${(m.availableMB / 1024).toFixed(1)} GB free of ${(m.totalMB / 1024).toFixed(1)} GB). Stopping the model to keep the server responsive. Use a smaller model or LM, or turn off Save memory.`);
@@ -2272,12 +2717,15 @@ async function status() {
     training: (() => { const a = activeTraining(); return a ? { id: a.id, name: a.name, status: a.status, stage: a.stage, progress: a.progress } : null; })(),
     imageJobs: { queued: imageQueue.filter((j) => j.status === 'queued').length, running: imageQueue.some((j) => j.status === 'running') },
     video: videoStatus(),
+    llm: await llmStatus(),
     config: {
       autoStart: state.autoStart,
       autoRestart: state.autoRestart,
       uiPort: state.uiPort,
       image: state.image,
       video: { ...state.video, timings: undefined },
+      llm: state.llm,
+      webui: { ...state.webui, secretKey: undefined },
       backend: state.backend,
       installedBackend: state.installedBackend,
       rocm: state.rocm,
@@ -2369,6 +2817,32 @@ const routes = {
       if (['auto', 'always', 'never'].includes(v.pauseMusic)) state.video.pauseMusic = v.pauseMusic;
       if (v.idleMinutes) state.video.idleMinutes = Math.max(1, Math.min(240, Number(v.idleMinutes)));
     }
+    let llmRestart = false, webuiRestart = false;
+    if (body.llm) {
+      const l = body.llm, before = JSON.stringify(state.llm);
+      if (l.port !== undefined) { const n = Number(l.port); if (!Number.isInteger(n) || n < 1024 || n > 65535) throw httpError(400, 'Ollama port must be 1024–65535'); state.llm.port = n; }
+      if (l.network !== undefined) state.llm.network = Boolean(l.network);
+      if (l.keepMinutes !== undefined) state.llm.keepMinutes = Math.max(0, Math.min(1440, Number(l.keepMinutes) || 0));
+      if (l.contextLength !== undefined) { const c = String(l.contextLength).trim(); if (c && !(Number(c) >= 512 && Number(c) <= 1048576)) throw httpError(400, 'Context length must be empty (automatic) or 512–1048576 tokens'); state.llm.contextLength = c; }
+      if (['auto', 'off'].includes(l.vulkan)) state.llm.vulkan = l.vulkan;
+      if (l.modelsDir !== undefined) {
+        const d = String(l.modelsDir).trim();
+        if (d && !path.isAbsolute(d)) throw httpError(400, 'Use a full path for the models folder, e.g. /mnt/Fukuoka/ollama-models');
+        state.llm.modelsDir = d;
+      }
+      if (l.autoStart !== undefined) state.llm.autoStart = Boolean(l.autoStart);
+      if (['auto', 'always', 'never'].includes(l.shareGpu)) state.llm.shareGpu = l.shareGpu;
+      const { shareGpu, autoStart, ...a } = state.llm; const b = JSON.parse(before); delete b.shareGpu; delete b.autoStart;
+      llmRestart = JSON.stringify(a) !== JSON.stringify(b) && Boolean(procs.llm.child);
+    }
+    if (body.webui) {
+      const w = body.webui;
+      if (w.port !== undefined) { const n = Number(w.port); if (!Number.isInteger(n) || n < 1024 || n > 65535) throw httpError(400, 'Open WebUI port must be 1024–65535'); webuiRestart ||= n !== state.webui.port; state.webui.port = n; }
+      if (w.signup !== undefined) { webuiRestart ||= Boolean(w.signup) !== state.webui.signup; state.webui.signup = Boolean(w.signup); }
+      if (w.name !== undefined && String(w.name).trim()) { webuiRestart ||= String(w.name).trim() !== state.webui.name; state.webui.name = String(w.name).trim().slice(0, 60); }
+      if (w.autoStart !== undefined) state.webui.autoStart = Boolean(w.autoStart);
+      webuiRestart &&= Boolean(procs.webui.child);
+    }
     if (body.backend && ['auto', 'nvidia', 'amd', 'cpu'].includes(body.backend)) state.backend = body.backend;
     if (body.rocm) {
       if (body.rocm.gfx !== undefined) state.rocm.gfx = String(body.rocm.gfx).trim();
@@ -2379,7 +2853,9 @@ const routes = {
     if (body.env) { state.memLevel = 0; if (body.env.MIRAI_VAE && body.env.MIRAI_VAE !== 'auto') state.vaeCpuAuto = false; if (body.env.MIRAI_ATTN && body.env.MIRAI_ATTN !== 'auto') state.attnSafeAuto = false; saveState(); } // new models or memory mode: try the GPU again
     await writeAceEnv();
     log('manager', 'Settings saved');
-    return { ok: true, restartNeeded: Boolean(procs.api.child) };
+    if (llmRestart) { log('manager', 'Restarting Ollama with the new settings'); stop(procs.llm).then(() => cleanStart(procs.llm)).catch((e) => log('manager', `Ollama restart failed: ${e.message}`)); }
+    if (webuiRestart || (llmRestart && procs.webui.child && body.llm?.port !== undefined)) { log('manager', 'Restarting Open WebUI with the new settings'); stop(procs.webui).then(() => ensureWebui()).catch((e) => log('manager', `Open WebUI restart failed: ${e.message}`)); }
+    return { ok: true, restartNeeded: Boolean(procs.api.child) && Boolean(body.env) };
   },
   // What "Best for this GPU" would pick with these (unsaved) Model settings, for the dashboard.
   'POST /config/preview': async (req) => {
@@ -2415,7 +2891,7 @@ const routes = {
   'POST /gpu/reset-level': async () => { state.memLevel = 0; state.vaeCpuAuto = false; state.attnSafeAuto = false; state.bf16BadAuto = false; saveState(); log('manager', 'Memory mode reset: the model will try the GPU first again'); return { ok: true }; },
   'POST /gpu/free': async () => {
     // Free everything: our own model + cover-art processes and any leftovers.
-    await Promise.all([stop(procs.api), stop(procs.img), stop(procs.vid), stop(procs.ui)]);
+    await Promise.all([stop(procs.api), stop(procs.img), stop(procs.vid), stop(procs.ui), llmInfo.up ? llmUnload().catch(() => {}) : null]);
     const r = await freeGpu('after stopping the model');
     return { ...r, message: r.killed.length ? `Stopped ${r.killed.length} leftover process(es)` : 'No leftover model processes found' };
   },
@@ -2548,6 +3024,7 @@ const server = http.createServer(async (req, res) => {
     }
     if (url.pathname.startsWith('/train/') && await handleTraining(req, url, send)) return;
     if (url.pathname.startsWith('/video/') && await handleVideo(req, url, res, send)) return;
+    if ((url.pathname.startsWith('/llm/') || url.pathname.startsWith('/webui/')) && await handleLlm(req, url, res, send)) return;
     if (url.pathname === '/token' && req.method === 'GET' && who.kind === 'session') {
       return send(200, { token: state.token }); // shown on request in the dashboard (advanced)
     }
@@ -2596,11 +3073,21 @@ server.listen(PORT, HOST, async () => {
   } else if (state.autoStart && isInstalled()) {
     cleanStart(procs.api).catch((e) => log('manager', `Auto-start failed: ${e.message}`));
   }
+  // Chat models and Open WebUI: Ollama loads no model until a chat asks for one, so it's cheap to start.
+  if (!safeMode && process.env.ENGINE_TEST_MODE !== '1') {
+    (async () => {
+      if (state.llm.autoStart && fs.existsSync(managedOllama())) {
+        if ((await llmCheck()).up) log('manager', `An Ollama is already running on port ${portOf(procs.llm)}; the engine uses it as it is.`);
+        else await ensureLlm();
+      }
+      if (state.webui.autoStart && webuiInstalled()) await ensureWebui();
+    })().catch((e) => log('manager', `Auto-start of chat models failed: ${e.message}`));
+  }
 });
 
 async function shutdown() {
   log('manager', 'Shutting down');
-  await Promise.all([stop(procs.api), stop(procs.ui), stop(procs.img), stop(procs.vid)]);
+  await Promise.all([stop(procs.api), stop(procs.ui), stop(procs.img), stop(procs.vid), stop(procs.webui), stop(procs.llm)]);
   try { fs.rmSync(ALIVE_FILE, { force: true }); } catch { /* ignore */ }
   clearTimeout(sessionSave);
   try { fs.writeFileSync(SESSIONS_FILE, JSON.stringify(Object.fromEntries(sessions)), { mode: 0o600 }); } catch { /* ignore */ }

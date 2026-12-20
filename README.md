@@ -1,6 +1,6 @@
 # Mirai Engine
 
-A small Node server for the **GPU machine**, the companion to [Mirai Music](https://github.com/Subuwu97/mirai-music). It installs, configures and supervises ACE-Step 1.5, with its own **web dashboard**: open the engine's address in a browser and unlock it with the token. You can also manage it from Mirai Music → ⚙ Settings → **Engine (GPU)**.
+A small Node server for the **GPU machine**, the companion to [Mirai Music](https://github.com/Subuwu97/mirai-music). It installs, configures and supervises ACE-Step 1.5 (and, optionally, local chat models with Ollama and Open WebUI), with its own **web dashboard**: open the engine's address in a browser and unlock it with the token. You can also manage it from Mirai Music → ⚙ Settings → **Engine (GPU)**.
 
 - No npm dependencies. Run `node server.js` (Node 20.12+).
 - Needs **git** and GPU drivers: **NVIDIA** (CUDA) or **AMD Radeon** (ROCm). It installs **uv** automatically if it's missing.
@@ -37,7 +37,7 @@ More options (from PowerShell in this folder, or after the `.bat`):
 | | |
 |---|---|
 | `.\start-engine.ps1 -Port 8020` | use another port |
-| `.\start-engine.ps1 -OpenFirewall` | let Mirai Music on other PCs connect (opens the dashboard port and ACE-Step's 8001 on private networks; asks for admin) |
+| `.\start-engine.ps1 -OpenFirewall` | let Mirai Music on other PCs connect (opens the dashboard port, ACE-Step's 8001 and Open WebUI's 8080 on private networks; asks for admin) |
 | `.\start-engine.ps1 -InstallStartup` | start hidden whenever you sign in (Task Scheduler), logging to `engine.log` |
 | `.\start-engine.ps1 -RemoveStartup` | undo that |
 | `stop-engine.bat` / `.\start-engine.ps1 -Stop` | stop the engine **and** the model processes it started |
@@ -82,6 +82,7 @@ Use this for a Radeon RX 7000/9000 card, such as an RX 7900 XTX, on Windows. The
 | Web UI | `uv run acestep` on port 7860 (Gradio) for LoRA training |
 | Cover art | on-demand image model (diffusers) for Mirai Music's Cover Studio, one request at a time, unloads when idle |
 | Video clips | optional: Wan 2.2 TI2V-5B turns a cover picture into a few seconds of motion for Mirai Music's music videos, with RAM offload on small cards |
+| Chat models | optional: Ollama for local text/chat models (sharing the GPU with the music model), Open WebUI as a chat app, and an OpenAI-compatible API for other apps |
 | Status | GPU name, VRAM, usage and temperature (nvidia-smi or rocm-smi); free disk space; install state; live logs (last 3000 lines) |
 
 ## AMD Radeon (ROCm)
@@ -250,6 +251,54 @@ Notes:
 - API (token or dashboard session): `GET/POST /train/jobs`, `PUT /train/jobs/:id/file?name=`, `POST /train/jobs/:id/start|stop`, `GET/DELETE /train/jobs/:id`.
 - If the engine restarts mid-training, the job is marked failed. Retry it from Mirai Music.
 
+## Chat models (Ollama) and Open WebUI 💬
+
+Besides the music model, the engine can run **local text and chat models** with [Ollama](https://ollama.com), and **[Open WebUI](https://openwebui.com)**, a ChatGPT-style web app for them. Both are optional and work without ACE-Step installed. Dashboard → **💬 Chat models** and **🌐 Open WebUI**.
+
+**Ollama**
+- **⤓ Install Ollama** downloads Ollama's portable package into `engine-data/ollama` (no installer, no root or admin): `ollama-linux-amd64.tar.zst` on Linux, `ollama-windows-amd64.zip` on Windows, plus AMD's ROCm package on Radeon machines. **Update** does the same with the newest version. It uses the same AMD card and GFX override as the music model. Vulkan (Ollama's extra Radeon support) stays on unless you turn it off.
+- **Already have Ollama?** If an Ollama is already running on the port (the Windows app or a Linux service), the engine uses that one as it is and shows *Running (outside the engine)*. One on the `PATH` is used if the engine hasn't downloaded its own.
+- **Models:** pick one in the **🧭 Model guide** (below) or type any name from [ollama.com/library](https://ollama.com/library), e.g. `qwen3.5:9b`, `gemma4:12b`, `gpt-oss:20b`, or `hf.co/<user>/<repo>:<quant>`. Models are stored in `engine-data/ollama-models`, or a folder you set (e.g. `/mnt/Fukuoka/ollama-models`).
+- **Small cards:** a model that doesn't fit is put partly on the GPU and partly in system RAM by Ollama itself. It runs, just slower. On cards under 20 GB the engine keeps one model loaded and one request at a time.
+- **Listens on 127.0.0.1 by default.** Ollama has no sign-in, so other machines and apps reach it through the engine (below). *Let other machines reach Ollama directly* opens it to the network; only use that on a trusted network.
+
+**🧭 Model guide** (dashboard): what to install for each kind of job, judged for this machine's GPU and RAM, with ⭐ on the best pick (the biggest model that fits on the GPU, or the smallest that runs at all):
+
+| Kind | Models | Runs in |
+|---|---|---|
+| 💬 General questions | `qwen3.5:4b`, `qwen3.5:9b`, `gemma4:12b`, `gemma4:26b`, `qwen3.5:27b` | Ollama |
+| 🧑‍💻 Coding | `qwen2.5-coder:7b`, `qwen3.6:27b`, `qwen3-coder:30b` | Ollama |
+| 👁 Pictures in, text out | `gemma4:e4b`, `gemma4:12b`, `qwen3.6:27b` | Ollama |
+| 🧠 Thinking / reasoning | `qwen3.5:9b`, `gpt-oss:20b`, `qwen3.6:35b` | Ollama |
+| ⚡ Quick & tiny | `qwen3.5:0.8b`, `qwen3.5:2b` | Ollama |
+| 📚 Documents (search) | `qwen3-embedding:0.6b`, `qwen3-embedding:4b` (for Open WebUI's document search) | Ollama |
+| 🎨 Image generation | Animagine XL 4.0, SDXL 1.0 (**Use for covers** switches the cover-art model) | the cover-art model |
+| 🎬 Video generation | Wan 2.2 TI2V-5B (**Turn on & install**) | the clip model |
+
+Each model says whether it fits on the GPU, would be split into system RAM (or, for pictures and video, run in low-VRAM / RAM-streaming mode), or is too big, and whether it also fits next to the running music model. Image and video generation stay in the engine's own diffusers models rather than Ollama, whose image generation is still experimental and not for AMD. `GET /llm/guide` returns the same list.
+
+**Sharing the GPU with the music model** (*Share the GPU*: Auto by default)
+- Before the music model starts, the chat model is unloaded if the two don't fit on the card together.
+- Before **video clips** or **style training**, the chat model is always unloaded (unless set to Never).
+- If the GPU runs out of memory while a chat model is loaded, the engine unloads the chat model first (before cover art, and before moving the music model to RAM). Mirai Music retries the song.
+- The next chat loads the model again by itself (a few seconds once it's downloaded). *Always* gives the GPU back first every time; *Never* is for big cards.
+- Chats during style training or clips can still load a model; the log warns when that happens.
+
+**Open WebUI**
+- **⤓ Install Open WebUI** makes its own Python 3.12 environment with uv in `engine-data/open-webui/venv` and installs the **CPU** build of PyTorch first (Open WebUI only uses it for document search), so it's a few GB and never takes GPU memory. Chats and settings live in `engine-data/open-webui/data`.
+- It starts on port **8080** (changeable) and talks to the engine's Ollama. **The first account you create in it becomes its admin.** New sign-ups are off unless you allow them; people who sign up wait for your approval in Open WebUI.
+- The first start takes a minute or two (it sets up its database and downloads a small search model).
+- Windows: `start-engine.ps1 -OpenFirewall` also opens 8080 for other PCs.
+
+**Using the models from other apps** (Mirai Music, your own apps, scripts): the engine forwards an **OpenAI-compatible API** at `http://<engine>/llm/v1` (and Ollama's own API at `/llm/api/…`), streaming included. Send the engine's API token as `Authorization: Bearer <token>`:
+
+```bash
+curl http://gpu-pc:8010/llm/v1/chat/completions -H "Authorization: Bearer $ENGINE_TOKEN" -H "Content-Type: application/json" \
+  -d '{"model":"qwen3.5:9b","messages":[{"role":"user","content":"Write three song titles about rain"}]}'
+```
+
+API (token or dashboard session): `GET /llm/status`, `POST /llm/install|start|stop|restart`, `GET /llm/models` (installed, loaded, suggestions), `GET /llm/guide` (the model guide), `POST /llm/pull {name}` (progress in `/llm/status` → `pulls`), `POST /llm/delete {name}`, `POST /llm/unload {name?}`, `POST /webui/install|start|stop|restart`.
+
 ## Options (`.env` or environment)
 
 | Variable | Default | |
@@ -270,7 +319,7 @@ Notes:
 
 ## Tests
 
-`npm test` runs the automated tests: the ACE-Step API key (new installs, upgrades, a key set by hand, a new key), the list of AMD wheels for native Windows, reading GPU memory on native Windows (from sample Windows output), and video clips (sizes, tiers and estimates, the clip queue and file download, and the out-of-memory retry, against a stand-in clip server). They start a throwaway engine on a free port with its own data folder, so they don't touch your install or the GPU.
+`npm test` runs the automated tests: the ACE-Step API key (new installs, upgrades, a key set by hand, a new key), the list of AMD wheels for native Windows, reading GPU memory on native Windows (from sample Windows output), video clips (sizes, tiers and estimates, the clip queue and file download, and the out-of-memory retry, against a stand-in clip server), and chat models (Ollama packages, model sizing, Ollama's settings, GPU sharing, and the model, download and OpenAI-style routes against a stand-in Ollama). They start a throwaway engine on a free port with its own data folder, so they don't touch your install or the GPU.
 
 ## Security
 

@@ -96,8 +96,9 @@ if ($OpenFirewall) {
   }
   $acePort = if ($env:ACESTEP_API_PORT) { $env:ACESTEP_API_PORT } else { '8001' }
   Remove-NetFirewallRule -DisplayName 'Mirai Engine' -ErrorAction SilentlyContinue
-  New-NetFirewallRule -DisplayName 'Mirai Engine' -Direction Inbound -Protocol TCP -LocalPort $Port, $acePort -Action Allow -Profile Private, Domain | Out-Null
-  Write-Host "Firewall opened for TCP $Port (dashboard) and $acePort (ACE-Step) on private networks." -ForegroundColor Green
+  $chatPort = if ($env:WEBUI_PORT) { $env:WEBUI_PORT } else { '8080' }
+  New-NetFirewallRule -DisplayName 'Mirai Engine' -Direction Inbound -Protocol TCP -LocalPort $Port, $acePort, $chatPort -Action Allow -Profile Private, Domain | Out-Null
+  Write-Host "Firewall opened for TCP $Port (dashboard), $acePort (ACE-Step) and $chatPort (Open WebUI) on private networks." -ForegroundColor Green
   Start-Sleep -Seconds 2
   return
 }

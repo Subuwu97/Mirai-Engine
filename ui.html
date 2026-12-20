@@ -82,7 +82,12 @@
   }
   .ll .t { color: #6b5f8a; margin-right: 8px; }
   .ll .s { display: inline-block; min-width: 62px; margin-right: 6px; color: var(--pink); }
-  .ll.api .s { color: var(--cyan); } .ll.ui .s { color: var(--green); } .ll.install .s { color: var(--amber); } .ll.img .s { color: var(--purple); }
+  .ll.api .s { color: var(--cyan); } .ll.ui .s { color: var(--green); } .ll.install .s { color: var(--amber); } .ll.img .s { color: var(--purple); } .ll.llm .s, .ll.webui .s { color: var(--amber); }
+  .mrow { display: flex; align-items: center; gap: 8px; padding: 6px 0; border-top: 1px solid var(--line); flex-wrap: wrap; }
+  .mrow:first-child { border-top: none; }
+  #guideList .mrow b { flex: 0 0 230px; }
+  @media (max-width: 700px) { #guideList .mrow b { flex: 1 1 100%; } }
+  .mrow b { flex: 1; min-width: 140px; word-break: break-all; }
 
   .login { min-height: 100vh; display: grid; place-items: center; padding: 20px; }
   .login .card { width: min(440px, 100%); padding: 28px; }
@@ -388,6 +393,88 @@
       </div>
     </div>
 
+    <!-- Model guide: what to install for each kind of job -->
+    <div class="card" id="guideCard">
+      <div class="head"><h3>🧭 Model guide</h3><span class="small muted" id="guideMachine"></span></div>
+      <p class="small muted" style="margin:0">What to install for each kind of job, judged for this machine. ⭐ is the best pick for it. Chat, coding and picture-reading models run in Ollama; image and video generation run in the engine's cover-art and clip models.</p>
+      <div class="tabs" id="guideTabs" style="flex-wrap:wrap"></div>
+      <div class="small muted" id="guideBlurb"></div>
+      <div id="guideList" class="small"></div>
+    </div>
+
+    <!-- Chat models (Ollama) + Open WebUI -->
+    <div class="grid2">
+      <form class="card" id="llmForm">
+        <div class="head"><h3>💬 Chat models (Ollama)</h3><span id="llmPill" class="pill">…</span></div>
+        <p class="small muted" style="margin:0">Runs local text and chat models next to the music model, with <b>Ollama</b>. They share the GPU: a chat model gives the GPU back when the music model, a style or video clips need it, and on small cards Ollama puts part of a big model in system RAM (slower, but it runs).</p>
+        <div class="small muted" id="llmLine"></div>
+        <div id="llmJobNote" class="note info hidden"></div>
+        <div class="row">
+          <button type="button" class="btn" id="llmInstallBtn">⤓ Install Ollama</button>
+          <button type="button" class="btn" id="llmStartBtn">▶ Start</button>
+          <button type="button" class="btn danger hidden" id="llmStopBtn">■ Stop</button>
+        </div>
+        <div id="llmModelsBox" class="hidden" style="display:flex;flex-direction:column;gap:8px">
+          <div class="small" style="font-weight:700">Models on this machine</div>
+          <div id="llmModels" class="small"></div>
+          <div class="row">
+            <input id="llmPullName" placeholder="Any model from ollama.com/library, e.g. qwen3.5:9b (or pick one in the Model guide)" style="flex:3;min-width:200px" />
+            <button type="button" class="btn" id="llmPullBtn">⤓ Download</button>
+          </div>
+          <div id="llmPulls" class="small"></div>
+        </div>
+        <details>
+          <summary class="small muted" style="cursor:pointer">Settings</summary>
+          <div class="form" style="margin-top:10px">
+            <label class="f"><span>Share the GPU with the music model</span>
+              <select name="shareGpu">
+                <option value="auto">Auto (give it back when both don't fit)</option>
+                <option value="always">Always give it back first</option>
+                <option value="never">Never (big cards only)</option>
+              </select>
+            </label>
+            <label class="f"><span>Keep a model loaded after a chat (minutes)</span><input name="keepMinutes" type="number" min="0" max="1440" /></label>
+            <label class="f"><span>Context length (tokens, empty = automatic)</span><input name="contextLength" placeholder="automatic" /></label>
+            <label class="f"><span>Vulkan (extra Radeon support)</span>
+              <select name="vulkan"><option value="auto">On (Ollama's default)</option><option value="off">Off</option></select>
+            </label>
+            <label class="f"><span>Models folder (empty = engine-data)</span><input name="modelsDir" placeholder="e.g. /mnt/Fukuoka/ollama-models" /></label>
+            <label class="f"><span>Ollama port</span><input name="port" type="number" min="1024" max="65535" /></label>
+          </div>
+          <label class="check" style="margin-top:8px"><input type="checkbox" name="autoStart" /> Start Ollama with the engine</label>
+          <label class="check"><input type="checkbox" name="network" /> Let other machines reach Ollama directly (it has no sign-in: only on a trusted network)</label>
+          <div class="row" style="justify-content:flex-end"><button class="btn primary" id="llmSave" disabled>Save</button></div>
+        </details>
+      </form>
+
+      <div style="display:flex;flex-direction:column;gap:16px">
+        <form class="card" id="webuiForm">
+          <div class="head"><h3>🌐 Open WebUI</h3><span id="webuiPill" class="pill">…</span></div>
+          <p class="small muted" style="margin:0">A ChatGPT-style web app for your local models: chats, documents, pictures and several accounts. It runs on the CPU (only the chat model uses the GPU). The <b>first account you create in it becomes its admin</b>.</p>
+          <div class="small muted" id="webuiLine"></div>
+          <div class="form">
+            <label class="f"><span>Port</span><input name="port" type="number" min="1024" max="65535" /></label>
+            <label class="f"><span>Name</span><input name="name" maxlength="60" /></label>
+          </div>
+          <label class="check"><input type="checkbox" name="signup" /> Let other people sign up (you approve them in Open WebUI)</label>
+          <label class="check"><input type="checkbox" name="autoStart" /> Start Open WebUI with the engine</label>
+          <div class="row" style="justify-content:flex-end">
+            <button type="button" class="btn" id="webuiInstallBtn">⤓ Install Open WebUI</button>
+            <button type="button" class="btn" id="webuiStartBtn">▶ Start</button>
+            <button type="button" class="btn danger hidden" id="webuiStopBtn">■ Stop</button>
+            <a class="btn hidden" id="webuiOpen" target="_blank" rel="noreferrer">Open ↗</a>
+            <button class="btn primary" id="webuiSave" disabled>Save</button>
+          </div>
+        </form>
+        <div class="card">
+          <h3>🔌 Use the models from other apps</h3>
+          <div class="small">OpenAI-compatible address (Mirai Music, your own apps, scripts). Send the engine's API token as <code>Authorization: Bearer …</code>:</div>
+          <div class="row"><code id="connLlm" style="font-size:.95rem">…</code><button class="btn" data-copy="connLlm">Copy</button></div>
+          <div class="small muted">Ollama's own API is at <code>/llm/api/…</code> on the same address.</div>
+        </div>
+      </div>
+    </div>
+
     <!-- Accounts -->
     <div class="grid2">
       <div class="card">
@@ -426,6 +513,7 @@
             <button data-f="ui">Web UI</button>
             <button data-f="img">Cover art</button>
             <button data-f="vid">Video clips</button>
+            <button data-f="llm">Chat</button>
           </div>
           <button class="link" id="logClear">Clear</button>
         </div>
@@ -733,6 +821,8 @@
       }
     }
 
+    renderLlm();
+
     // Connect info
     $('connAce').textContent = 'http://' + host + ':' + (env.ACESTEP_API_PORT || 8001);
     $('connEngine').textContent = location.origin;
@@ -851,6 +941,144 @@
   $('vidCancelBtn').onclick = (e) => action('/video/cancel', 'Waiting clips cancelled', e.currentTarget);
   $('vidStopBtn').onclick = (e) => action('/video/stop', 'Video-clip model unloaded', e.currentTarget);
 
+  // ---------- chat models (Ollama) + Open WebUI ----------
+  let llmDirty = false, webuiDirty = false, llmModels = null, llmModelsAt = 0, llmModelsBusy = false;
+  const gb = (mb) => (mb / 1024).toFixed(mb >= 10240 ? 0 : 1) + ' GB';
+  const FIT = { gpu: '✓ fits on the GPU', split: '◐ part in system RAM (slower)', 'too-big': '✕ too big for this machine' };
+  function renderLlm() {
+    const l = st.llm; if (!l) return;
+    const lc = st.config.llm || {}, wc = st.config.webui || {}, w = l.webui || {};
+    const host = location.hostname, sideJob = l.job && l.job.status === 'running';
+    const up = l.up, own = ['running', 'starting', 'stopping'].includes(l.status);
+    setPill($('llmPill'), up ? 'running' : l.status === 'crashed' ? 'crashed' : l.installed ? l.status : '',
+      up ? (l.external ? 'Running (outside the engine)' : 'Running') : !l.installed ? 'Not installed' : (LABEL[l.status] || l.status));
+    const loaded = (l.loaded || []).map((m) => m.name + ' (' + (m.vramMB ? gb(m.vramMB) + ' on the GPU' : 'in RAM') + (m.sizeMB > m.vramMB + 256 && m.vramMB ? ', ' + gb(m.sizeMB - m.vramMB) + ' in RAM' : '') + ')');
+    $('llmLine').textContent = !l.installed && !up ? 'Ollama isn\'t installed. Install downloads its portable package (about 2 GB' + (l.vendor === 'amd' ? ', plus AMD\'s ROCm libraries' : '') + ') into the engine\'s folder.' :
+      'Ollama ' + (l.version || '') + (l.external ? ' · started outside the engine (e.g. as a service); the engine uses it as it is' : '') +
+      ' · models in ' + l.modelsDir + (loaded.length ? ' · loaded now: ' + loaded.join(', ') : up ? ' · no model loaded' : '') + (l.lastError ? ' · last exit: ' + l.lastError : '');
+    show($('llmJobNote'), Boolean(l.job));
+    if (l.job) { $('llmJobNote').className = 'note ' + (l.job.status === 'failed' ? 'err' : l.job.status === 'done' ? 'ok' : 'info'); $('llmJobNote').textContent = l.job.name + ': ' + (l.job.status === 'running' ? (l.job.step || '…') + ' (see the log)' : l.job.status === 'failed' ? l.job.error : 'done'); }
+    $('llmInstallBtn').textContent = l.managed ? '⤓ Update Ollama' : '⤓ Install Ollama';
+    $('llmInstallBtn').disabled = sideJob;
+    show($('llmStartBtn'), l.installed && !own && !up); show($('llmStopBtn'), own);
+    $('llmStartBtn').disabled = sideJob;
+    show($('llmModelsBox'), up);
+    if (up && (!llmModels || Date.now() - llmModelsAt > 15000 || (l.pulls || []).some((p) => !p.finishedAt))) loadLlmModels();
+    if (!guide || Date.now() - guideAt > 20000 || (l.pulls || []).some((p) => !p.finishedAt || Date.now() - p.finishedAt < 6000)) loadGuide();
+    $('llmPulls').innerHTML = (l.pulls || []).map((p) => '<div>' + esc(p.name) + ': ' + (p.error ? '<span style="color:var(--red)">' + esc(p.error) + '</span>' : p.finishedAt ? '✓ ready' :
+      esc(p.status || 'starting') + (p.percent != null ? ' ' + p.percent + '%' + (p.total ? ' of ' + gb(p.total / 1048576) : '') : '')) + '</div>').join('');
+    if (!llmDirty) {
+      const f = $('llmForm').elements;
+      f.shareGpu.value = lc.shareGpu || 'auto'; f.keepMinutes.value = lc.keepMinutes ?? 5; f.contextLength.value = lc.contextLength || '';
+      f.vulkan.value = lc.vulkan || 'auto'; f.modelsDir.value = lc.modelsDir || ''; f.port.value = lc.port || 11434;
+      f.autoStart.checked = lc.autoStart !== false; f.network.checked = Boolean(lc.network);
+    }
+    // Open WebUI
+    const wUp = ['running', 'starting', 'stopping'].includes(w.status);
+    setPill($('webuiPill'), w.status === 'running' ? 'running' : w.status, !w.installed ? 'Not installed' : (LABEL[w.status] || w.status));
+    $('webuiLine').textContent = !w.installed ? 'Install sets up its own Python environment (a few GB, no GPU libraries).' :
+      (w.status === 'starting' ? 'Starting… the first start can take a minute or two. ' : '') + (!up ? 'Start Ollama to chat. ' : '') + (w.lastError ? 'Last exit: ' + w.lastError : '');
+    $('webuiInstallBtn').textContent = w.installed ? '⤓ Update Open WebUI' : '⤓ Install Open WebUI';
+    $('webuiInstallBtn').disabled = sideJob;
+    show($('webuiStartBtn'), w.installed && !wUp); show($('webuiStopBtn'), wUp); show($('webuiOpen'), w.status === 'running');
+    $('webuiStartBtn').disabled = sideJob;
+    $('webuiOpen').href = 'http://' + host + ':' + (wc.port || 8080);
+    if (!webuiDirty) { const f = $('webuiForm').elements; f.port.value = wc.port || 8080; f.name.value = wc.name || 'Mirai Chat'; f.signup.checked = Boolean(wc.signup); f.autoStart.checked = wc.autoStart !== false; }
+    $('connLlm').textContent = location.origin + '/llm/v1';
+  }
+  async function loadLlmModels() {
+    if (llmModelsBusy) return; llmModelsBusy = true;
+    try { llmModels = await call('GET', '/llm/models'); llmModelsAt = Date.now(); renderLlmModels(); } catch { /* shown on the next status */ }
+    llmModelsBusy = false;
+  }
+  function renderLlmModels() {
+    const m = llmModels; if (!m) return;
+    const loaded = new Set((m.loaded || []).map((x) => x.name));
+    $('llmModels').innerHTML = m.models.length ? m.models.map((x) => '<div class="mrow"><b>' + esc(x.name) + '</b><span class="muted">' + gb(x.sizeMB) + (x.params ? ' · ' + esc(x.params) : '') + (x.quant ? ' · ' + esc(x.quant) : '') + '</span>' +
+      (loaded.has(x.name) ? '<span class="pill running">loaded</span><button type="button" class="btn" data-unload="' + esc(x.name) + '">Unload</button>' : '') +
+      '<button type="button" class="btn danger" data-del="' + esc(x.name) + '">Delete</button></div>').join('') : '<span class="muted">No models yet. Pick one below.</span>';
+  }
+  // ---------- model guide ----------
+  let guide = null, guideAt = 0, guideBusy = false, guideTab = 'general';
+  async function loadGuide() {
+    if (guideBusy) return; guideBusy = true;
+    try { guide = await call('GET', '/llm/guide'); guideAt = Date.now(); renderGuide(); } catch { /* next refresh */ }
+    guideBusy = false;
+  }
+  function renderGuide() {
+    const g = guide; if (!g) return;
+    $('guideMachine').textContent = (g.gpuMB ? gb(g.gpuMB) + ' ' + (g.vendor === 'amd' ? 'AMD' : g.vendor === 'nvidia' ? 'NVIDIA' : '') + ' GPU' : 'No GPU found') + ' · ' + gb(g.ramMB) + ' RAM';
+    const tabs = g.categories.map((c) => '<button type="button" data-tab="' + c.id + '" class="' + (c.id === guideTab ? 'active' : '') + '">' + c.icon + ' ' + esc(c.label) + '</button>').join('');
+    if ($('guideTabs').dataset.sig !== tabs) { $('guideTabs').innerHTML = tabs; $('guideTabs').dataset.sig = tabs; }
+    const c = g.categories.find((x) => x.id === guideTab) || g.categories[0];
+    $('guideBlurb').textContent = c.blurb + (c.runs === 'video' && !g.video.ramOk ? ' Needs about ' + g.video.ramNeedGB + ' GB of system RAM.' : '');
+    const action = (m) => {
+      if (c.runs === 'ollama') {
+        if (m.installed) return '<span class="pill ok">✓ Installed</span>';
+        if (m.pulling != null) return '<span class="pill warn">Downloading ' + m.pulling + '%</span>';
+        if (!g.ollama.installed && !g.ollama.up) return '<button type="button" class="btn" disabled title="Install Ollama in the Chat models card first">Install Ollama first</button>';
+        return '<button type="button" class="btn' + (m.name === c.best ? ' primary' : '') + '" data-pull="' + esc(m.name) + '"' + (m.fit === 'too-big' ? ' disabled' : '') + '>⤓ Download</button>';
+      }
+      if (m.installed) return '<span class="pill ok">✓ ' + (c.runs === 'image' ? 'In use' : 'On') + '</span>';
+      if (!g.aceInstalled) return '<button type="button" class="btn" disabled title="Image and video models use ACE-Step\'s Python environment">Install ACE-Step first</button>';
+      return '<button type="button" class="btn' + (m.name === c.best ? ' primary' : '') + '" data-' + c.runs + '="' + esc(m.name) + '"' + (m.fit === 'too-big' ? ' disabled' : '') + '>' + (c.runs === 'image' ? 'Use for covers' : 'Turn on & install') + '</button>';
+    };
+    const fitText = (m) => c.runs === 'image' && m.fit === 'split' ? '◐ low-VRAM mode (slower)' : c.runs === 'video' && m.fit === 'split' ? '◐ streams from system RAM (slow)' : FIT[m.fit];
+    $('guideList').innerHTML = c.models.map((m) => '<div class="mrow">' +
+      '<b>' + (m.name === c.best ? '⭐ ' : '') + esc(m.label) + '</b>' +
+      '<span class="muted" style="flex:2;min-width:200px">~' + m.gb + ' GB · ' + fitText(m) + (m.besideMusic ? ' · fits next to the music model' : '') + '<br>' + esc(m.note) + '</span>' +
+      action(m) + '</div>').join('') + (c.best ? '' : '<div class="muted" style="padding-top:6px">Nothing here runs well on this machine.</div>');
+  }
+  $('guideTabs').onclick = (e) => { const t = e.target.closest('[data-tab]'); if (!t) return; guideTab = t.dataset.tab; $('guideTabs').dataset.sig = ''; renderGuide(); };
+  $('guideList').onclick = async (e) => {
+    const b = e.target.closest('button'); if (!b || b.disabled) return;
+    try {
+      if (b.dataset.pull) { await call('POST', '/llm/pull', { name: b.dataset.pull }); toast('Downloading ' + b.dataset.pull + '…'); }
+      else if (b.dataset.image) { await call('PUT', '/config', { image: { model: b.dataset.image, enabled: true } }); toast('Cover art now uses ' + b.dataset.image.split('/').pop() + '. It downloads with the next cover'); if (st && st.img.status === 'running') await call('POST', '/image/restart'); }
+      else if (b.dataset.video) { await call('PUT', '/config', { video: { enabled: true } }); await call('POST', '/video/install'); toast('Video clips on. Installing support; the model downloads with the first clip'); }
+      else return;
+    } catch (err) { toast('⚠ ' + err.message); }
+    guideAt = 0; imgDirty = false; vidDirty = false; refresh();
+  };
+
+  $('llmModels').onclick = async (e) => {
+    const del = e.target.dataset.del, un = e.target.dataset.unload;
+    try {
+      if (del) { if (!confirm('Delete ' + del + ' from this machine?')) return; await call('POST', '/llm/delete', { name: del }); toast('Deleted ' + del); }
+      else if (un) { await call('POST', '/llm/unload', { name: un }); toast('Unloaded ' + un); }
+      else return;
+    } catch (err) { toast('⚠ ' + err.message); }
+    llmModelsAt = 0; refresh();
+  };
+  $('llmPullBtn').onclick = async () => {
+    const name = $('llmPullName').value.trim();
+    if (!name) return toast('Type a model name, or pick one in the Model guide');
+    try { await call('POST', '/llm/pull', { name }); $('llmPullName').value = ''; toast('Downloading ' + name + '…'); } catch (err) { toast('⚠ ' + err.message); }
+    refresh();
+  };
+  $('llmPullName').addEventListener('keydown', (e) => { if (e.key === 'Enter') { e.preventDefault(); $('llmPullBtn').click(); } });
+  $('llmInstallBtn').onclick = (e) => action('/llm/install', 'Downloading Ollama. Watch the log', e.currentTarget);
+  $('llmStartBtn').onclick = (e) => action('/llm/start', 'Starting Ollama…', e.currentTarget);
+  $('llmStopBtn').onclick = (e) => action('/llm/stop', 'Ollama stopped', e.currentTarget);
+  $('llmForm').addEventListener('input', (e) => { if (e.target.id === 'llmPullName') return; llmDirty = true; $('llmSave').disabled = false; });
+  $('llmForm').onsubmit = async (e) => {
+    e.preventDefault();
+    const f = e.currentTarget.elements;
+    const llm = { shareGpu: f.shareGpu.value, keepMinutes: Number(f.keepMinutes.value) || 0, contextLength: f.contextLength.value.trim(), vulkan: f.vulkan.value,
+      modelsDir: f.modelsDir.value.trim(), port: Number(f.port.value) || 11434, autoStart: f.autoStart.checked, network: f.network.checked };
+    try { await call('PUT', '/config', { llm }); llmDirty = false; $('llmSave').disabled = true; toast('Saved ✓'); refresh(); } catch (err) { toast('⚠ ' + err.message); }
+  };
+  $('webuiInstallBtn').onclick = (e) => action('/webui/install', 'Installing Open WebUI. It takes a few minutes; watch the log', e.currentTarget);
+  $('webuiStartBtn').onclick = (e) => action('/webui/start', 'Starting Open WebUI…', e.currentTarget);
+  $('webuiStopBtn').onclick = (e) => action('/webui/stop', 'Open WebUI stopped', e.currentTarget);
+  $('webuiForm').addEventListener('input', () => { webuiDirty = true; $('webuiSave').disabled = false; });
+  $('webuiForm').onsubmit = async (e) => {
+    e.preventDefault();
+    const f = e.currentTarget.elements;
+    const webui = { port: Number(f.port.value) || 8080, name: f.name.value.trim(), signup: f.signup.checked, autoStart: f.autoStart.checked };
+    try { await call('PUT', '/config', { webui }); webuiDirty = false; $('webuiSave').disabled = true; toast('Saved ✓'); refresh(); } catch (err) { toast('⚠ ' + err.message); }
+  };
+
   // ---------- logs ----------
   async function pollLogs() {
     try {
@@ -863,7 +1091,7 @@
   }
   function renderLogs() {
     const box = $('log');
-    const lines = logFilter === 'all' ? logLines : logLines.filter((l) => l.src === logFilter || (logFilter === 'install' && l.src === 'manager'));
+    const lines = logFilter === 'all' ? logLines : logLines.filter((l) => l.src === logFilter || (logFilter === 'install' && l.src === 'manager') || (logFilter === 'llm' && l.src === 'webui'));
     box.innerHTML = lines.length ? lines.map((l) =>
       '<div class="ll ' + l.src + '"><span class="t">' + new Date(l.t).toLocaleTimeString() + '</span><span class="s">' + l.src + '</span>' + esc(l.text) + '</div>'
     ).join('') : '<span class="muted">Nothing yet.</span>';
