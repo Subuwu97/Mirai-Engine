@@ -16,12 +16,12 @@ import { adapterDir } from './lib/adapter.js';
 import { parkNameOnlyCaptions, restoreParkedCaptions, saveGeneratedLabels } from './lib/captions.js';
 import { fitEstimate, fitAdvice, bestSetup, describeSetup, plannerSize, defaultTakes, coverArtFits, COVER_ART_GB } from './lib/fit.js';
 import { VIDEO_MODEL, QUALITIES, clipRequest, pickTier, estimates as videoEstimates, recordTiming, shouldPauseMusic } from './lib/video.js';
-import { OLLAMA_PORT, WEBUI_PORT, WEBUI_PYTHON, ollamaAssets, ollamaBinRel, suggestions as llmSuggestions, modelGuide, cleanModelName, ollamaEnv, webuiEnv, shouldYield, pullLine } from './lib/llm.js';
+import { OLLAMA_PORT, WEBUI_PORT, WEBUI_PYTHON, ollamaAssets, ollamaBinRel, suggestions as llmSuggestions, modelGuide, chatBackend, ollamaTrouble, cleanModelName, ollamaEnv, webuiEnv, shouldYield, pullLine } from './lib/llm.js';
 import { Readable, Transform } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import zlib from 'node:zlib';
 
-const VERSION = '0.14.0';
+const VERSION = '0.14.1';
 const IS_WIN = process.platform === 'win32';
 // WSL2 on Windows: the GPU appears as /dev/dxg (no /dev/kfd, no /sys/class/drm cards)
 const IS_WSL = process.platform === 'linux' && (fs.existsSync('/dev/dxg') || /microsoft/i.test((() => { try { return fs.readFileSync('/proc/version', 'utf8'); } catch { return ''; } })()));
@@ -103,7 +103,7 @@ function loadState() {
     video: { enabled: false, installed: false, model: VIDEO_MODEL, tier: 'auto', pauseMusic: 'auto', idleMinutes: 5, port: 8003, timings: {}, ...(s.video || {}) },
     // Local chat/text models (Ollama), next to the music model. Off until Ollama is installed from the dashboard.
     //  shareGpu: auto (the chat model gives the GPU back when the music setup needs it) | always | never
-    llm: { port: OLLAMA_PORT, network: false, keepMinutes: 5, contextLength: '', vulkan: 'auto', modelsDir: '', autoStart: true, shareGpu: 'auto', version: '', ...(s.llm || {}) },
+    llm: { port: OLLAMA_PORT, network: false, keepMinutes: 5, contextLength: '', gpuBackend: s.llm?.gpuBackend || (s.llm?.vulkan === 'off' ? 'rocm' : 'auto'), autoBackend: '', loadMinutes: 15, modelsDir: '', autoStart: true, shareGpu: 'auto', version: '', ...(s.llm || {}) },
     // Open WebUI: a ChatGPT-style web app for the local models
     webui: { installed: false, port: WEBUI_PORT, autoStart: true, signup: false, name: 'Mirai Chat', ...(s.webui || {}), secretKey: s.webui?.secretKey || randomBytes(32).toString('hex') },
   };
@@ -135,6 +135,7 @@ function log(src, text) {
     // The engine checks Ollama and Open WebUI every few seconds; their access-log lines for those checks are noise.
     if (src === 'llm' && /\[GIN\].*\|\s*(GET|HEAD)\s+"\/(api\/(version|ps|tags))?"/.test(line)) continue;
     if (src === 'webui' && /"(GET|HEAD) \/health HTTP/.test(line)) continue;
+    if (src === 'llm') llmWatch(line);
     if (src === 'api' && /out of memory|OutOfMemoryError|HIP error: out of memory/i.test(line)) { lastOom = Date.now(); if (/total capacity/.test(line)) lastOomText = line; onGpuOom(); }
     if (src === 'api' && /AudioSaver\].*(failed|Failed)|ffmpeg executable not found/.test(line)) logs.push({ n: ++logSeq, t: Date.now(), src: 'manager', text: '⚠ ACE-Step couldn\'t save the audio file (see the line above). For MP3 it needs ffmpeg. The engine installs a private copy on the next model start, or run apt install ffmpeg.' });
     logs.push({ n: ++logSeq, t: Date.now(), src, text: line.slice(0, 2000) });
@@ -1298,6 +1299,33 @@ const llmInfo = { up: false, external: false, version: '', loaded: [], checkedAt
 const llmPulls = new Map(); // name → { name, status, percent, completed, total, error, startedAt, finishedAt }
 let llmJob = null;          // Ollama / Open WebUI installs run beside the music model's jobs, not in their way
 
+/**
+ * Ollama's log, line by line: when a model doesn't start on a Radeon through ROCm (the GPU never
+ * answers: a load timeout at 0%, or GPU discovery failing), switch the chat models to Vulkan and
+ * restart Ollama. Ollama's Linux ROCm libraries are ROCm 7 and hang on an older kernel driver.
+ */
+let llmSwitching = false;
+function llmWatch(line) {
+  const t = ollamaTrouble(line);
+  if (!t) return;
+  const route = chatBackend(state.llm, effectiveBackend());
+  const stuck = t.kind === 'gpu-discovery' || (t.kind === 'load-timeout' && (t.progress == null || t.progress < 0.05));
+  if (route === 'rocm' && (state.llm.gpuBackend || 'auto') === 'auto' && stuck && !llmSwitching) {
+    llmSwitching = true;
+    state.llm.autoBackend = 'vulkan';
+    saveState();
+    log('manager', `⚠ The chat model didn't start on the Radeon through ROCm (${t.kind === 'gpu-discovery' ? 'the GPU wasn\'t found' : 'the GPU never answered'}). This usually means the kernel driver is older than the ROCm 7 that Ollama brings. Switching chat models to Vulkan and restarting Ollama; send the message again in a moment. (Settings → GPU backend changes this.)`);
+    (async () => { await stop(procs.llm); procs.llm.restarts = 0; await cleanStart(procs.llm); })()
+      .catch((e) => log('manager', `Ollama restart failed: ${e.message}`)).finally(() => { llmSwitching = false; });
+    return;
+  }
+  if (t.kind === 'load-timeout') {
+    log('manager', t.progress != null && t.progress >= 0.05
+      ? `⚠ A chat model took longer than ${state.llm.loadMinutes || 15} minutes to load (it got to ${Math.round(t.progress * 100)}%). Big models on a hard disk or split into system RAM are slow the first time: raise "Wait for a model to load" in the chat settings, or use a smaller model.`
+      : `⚠ A chat model didn't start (${route === 'vulkan' ? 'Vulkan' : route === 'rocm' ? 'ROCm' : route}). The lines above in this log say why. Try GPU backend: ${route === 'vulkan' ? 'CPU only, to check the model itself works' : 'Vulkan'} in the chat settings.`);
+  }
+}
+
 function standaloneEnv(p) {
   const env = { ...process.env, PYTHONUNBUFFERED: '1' };
   if (p.name === 'llm') {
@@ -1578,7 +1606,7 @@ async function llmStatus() {
     ...procView(procs.llm),
     installed: Boolean(ollamaBin()), managed: fs.existsSync(managedOllama()), binary: ollamaBin() || null,
     version: llmInfo.version || state.llm.version || '', up: llmInfo.up, external: llmInfo.up && !procs.llm.child,
-    loaded: llmInfo.loaded, modelsDir: llmModelsDir(), vendor,
+    loaded: llmInfo.loaded, modelsDir: llmModelsDir(), vendor, route: chatBackend(state.llm, vendor),
     pulls: [...llmPulls.values()].filter((p) => !p.finishedAt || Date.now() - p.finishedAt < 10 * 60_000),
     job: llmJob,
     gpuMB, ramMB: mem.totalMB,
@@ -2824,7 +2852,12 @@ const routes = {
       if (l.network !== undefined) state.llm.network = Boolean(l.network);
       if (l.keepMinutes !== undefined) state.llm.keepMinutes = Math.max(0, Math.min(1440, Number(l.keepMinutes) || 0));
       if (l.contextLength !== undefined) { const c = String(l.contextLength).trim(); if (c && !(Number(c) >= 512 && Number(c) <= 1048576)) throw httpError(400, 'Context length must be empty (automatic) or 512–1048576 tokens'); state.llm.contextLength = c; }
-      if (['auto', 'off'].includes(l.vulkan)) state.llm.vulkan = l.vulkan;
+      if (['auto', 'rocm', 'vulkan', 'cpu'].includes(l.gpuBackend)) {
+        // Choosing Auto again lets ROCm have another go (e.g. after a driver update)
+        if (l.gpuBackend === 'auto' || l.gpuBackend !== state.llm.gpuBackend) state.llm.autoBackend = '';
+        state.llm.gpuBackend = l.gpuBackend;
+      }
+      if (l.loadMinutes !== undefined) state.llm.loadMinutes = Math.max(5, Math.min(120, Number(l.loadMinutes) || 15));
       if (l.modelsDir !== undefined) {
         const d = String(l.modelsDir).trim();
         if (d && !path.isAbsolute(d)) throw httpError(400, 'Use a full path for the models folder, e.g. /mnt/Fukuoka/ollama-models');

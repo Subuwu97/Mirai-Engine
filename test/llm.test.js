@@ -4,7 +4,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import http from 'node:http';
 import { startEngine, freePort } from './helpers.js';
-import { ollamaAssets, ollamaBinRel, modelFit, suggestions, modelGuide, bestPick, cleanModelName, ollamaEnv, webuiEnv, shouldYield, pullLine } from '../lib/llm.js';
+import { ollamaAssets, ollamaBinRel, modelFit, suggestions, modelGuide, bestPick, chatBackend, ollamaTrouble, cleanModelName, ollamaEnv, webuiEnv, shouldYield, pullLine } from '../lib/llm.js';
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
@@ -65,10 +65,11 @@ test('Ollama and Open WebUI environments', () => {
   assert.equal(small.OLLAMA_MAX_LOADED_MODELS, '1');
   assert.equal(small.HSA_OVERRIDE_GFX_VERSION, '10.3.0');
   assert.equal(small.ROCR_VISIBLE_DEVICES, '1');
-  assert.equal(small.OLLAMA_VULKAN, undefined);
+  assert.equal(small.OLLAMA_VULKAN, '0', 'ROCm only, so a ROCm failure shows');
+  assert.equal(small.OLLAMA_LOAD_TIMEOUT, '15m');
   const win = ollamaEnv({ llm, gpuMB: 12 * 1024, vendor: 'amd', rocm: { device: '0' }, modelsDir: 'C:\\m', isWin: true });
   assert.equal(win.HIP_VISIBLE_DEVICES, '0');
-  const big = ollamaEnv({ llm: { ...llm, network: true, contextLength: '16384', vulkan: 'off', keepMinutes: 0 }, gpuMB: 24 * 1024, vendor: 'nvidia', modelsDir: '/m' });
+  const big = ollamaEnv({ llm: { ...llm, network: true, contextLength: '16384', gpuBackend: 'cpu', keepMinutes: 0 }, gpuMB: 24 * 1024, vendor: 'nvidia', modelsDir: '/m' });
   assert.equal(big.OLLAMA_HOST, '0.0.0.0:11434');
   assert.equal(big.OLLAMA_CONTEXT_LENGTH, '16384');
   assert.equal(big.OLLAMA_VULKAN, '0');
@@ -79,6 +80,25 @@ test('Ollama and Open WebUI environments', () => {
   assert.equal(w.WEBUI_SECRET_KEY, 'k');
   assert.equal(w.ENABLE_SIGNUP, 'False');
   assert.equal(w.CUDA_VISIBLE_DEVICES, '');
+});
+
+test('Radeons: ROCm, or Vulkan once ROCm failed here', () => {
+  const llm = { port: 11434, keepMinutes: 5 };
+  assert.equal(chatBackend({}, 'amd'), 'rocm');
+  assert.equal(chatBackend({ autoBackend: 'vulkan' }, 'amd'), 'vulkan');
+  assert.equal(chatBackend({ gpuBackend: 'rocm', autoBackend: 'vulkan' }, 'amd'), 'rocm', 'a choice beats the automatic switch');
+  assert.equal(chatBackend({ vulkan: 'off' }, 'amd'), 'rocm', 'old setting');
+  assert.equal(chatBackend({}, 'nvidia'), 'gpu');
+  assert.equal(chatBackend({}, 'cpu'), 'cpu');
+  const vk = ollamaEnv({ llm: { ...llm, autoBackend: 'vulkan' }, gpuMB: 24576, vendor: 'amd', rocm: { gfx: '11.0.0', device: '0' }, modelsDir: '/m' });
+  assert.equal(vk.OLLAMA_VULKAN, '1');
+  assert.equal(vk.ROCR_VISIBLE_DEVICES, '-1');
+  assert.equal(vk.HSA_OVERRIDE_GFX_VERSION, undefined);
+  assert.deepEqual(ollamaTrouble('level=ERROR msg="error loading llama server" error="timed out waiting for llama-server to start - progress 0.00 - "'), { kind: 'load-timeout', progress: 0 });
+  assert.deepEqual(ollamaTrouble('Error: timed out waiting for llama runner to start - progress 0.73 -'), { kind: 'load-timeout', progress: 0.73 });
+  assert.deepEqual(ollamaTrouble('timed out waiting for llama-server to start -'), { kind: 'load-timeout', progress: null });
+  assert.deepEqual(ollamaTrouble('level=WARN msg="failure during GPU discovery" error="timeout"'), { kind: 'gpu-discovery' });
+  assert.equal(ollamaTrouble('level=INFO msg="llama runner started in 3.2 seconds"'), null);
 });
 
 test('when the chat model gives the GPU back', () => {
@@ -246,5 +266,57 @@ http.createServer((q, s) => { s.setHeader('Content-Type', 'application/json');
     await e.call('POST', '/llm/stop');
     s = (await e.call('GET', '/llm/status')).body;
     assert.equal(s.status, 'stopped'); assert.equal(s.up, false);
+  } finally { await e.stop(); }
+});
+
+test('a Radeon whose ROCm never answers switches the chat models to Vulkan', { skip: process.platform === 'win32' }, async () => {
+  const fs = await import('node:fs');
+  const path = await import('node:path');
+  const os = await import('node:os');
+  const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'mirai-engine-test-'));
+  const bin = path.join(dataDir, 'ollama', 'bin', 'ollama');
+  fs.mkdirSync(path.dirname(bin), { recursive: true });
+  // Stand-in: with ROCm visible, loading a model "hangs" like Ollama's ROCm 7 on an old driver
+  fs.writeFileSync(bin, `#!${process.execPath}
+const http = require('http');
+if (process.argv[2] === '--version') { console.log('ollama version is 0.40.12'); process.exit(0); }
+const [host, port] = process.env.OLLAMA_HOST.split(':');
+const rocm = process.env.ROCR_VISIBLE_DEVICES !== '-1';
+http.createServer((q, s) => { s.setHeader('Content-Type', 'application/json');
+  if (q.url === '/api/version') return s.end(JSON.stringify({ version: '0.40.12' }));
+  if (q.url === '/api/ps') return s.end(JSON.stringify({ models: [] }));
+  if (q.url === '/api/tags') return s.end(JSON.stringify({ models: [], env: { ROCR: process.env.ROCR_VISIBLE_DEVICES || '', VULKAN: process.env.OLLAMA_VULKAN || '', TIMEOUT: process.env.OLLAMA_LOAD_TIMEOUT } }));
+  if (q.url === '/v1/chat/completions') {
+    if (rocm) { console.error('time=x level=ERROR source=sched.go msg="error loading llama server" error="timed out waiting for llama-server to start - progress 0.00 - "'); s.statusCode = 500; return s.end(JSON.stringify({ error: 'timed out waiting for llama-server to start - progress 0.00 - ' })); }
+    return s.end(JSON.stringify({ choices: [{ message: { content: 'hi from vulkan' } }] }));
+  }
+  s.statusCode = 404; s.end('{}'); }).listen(Number(port), host);
+`, { mode: 0o755 });
+  const port = await freePort();
+  const e = await startEngine({ dataDir, state: { backend: 'amd', llm: { port } } });
+  try {
+    assert.equal((await e.call('POST', '/llm/start')).status, 200);
+    const waitUp = async () => { for (let i = 0; i < 60; i++) { const s = (await e.call('GET', '/llm/status')).body; if (s.up && s.status === 'running') return s; await sleep(200); } throw new Error('Ollama stand-in did not come up'); };
+    let s = await waitUp();
+    assert.equal(s.route, 'rocm');
+    assert.equal((await e.call('GET', '/llm/api/tags')).body.env.VULKAN, '0');
+    const first = await e.call('POST', '/llm/v1/chat/completions', { model: 'm', messages: [] });
+    assert.equal(first.status, 500);
+    // The engine saw the timeout in Ollama's log, switched to Vulkan and restarted Ollama
+    for (let i = 0; i < 50 && e.state().llm.autoBackend !== 'vulkan'; i++) await sleep(100);
+    assert.equal(e.state().llm.autoBackend, 'vulkan');
+    await sleep(1500);
+    s = await waitUp();
+    assert.equal(s.route, 'vulkan');
+    const env = (await e.call('GET', '/llm/api/tags')).body.env;
+    assert.equal(env.ROCR, '-1'); assert.equal(env.VULKAN, '1'); assert.equal(env.TIMEOUT, '15m');
+    const again = await e.call('POST', '/llm/v1/chat/completions', { model: 'm', messages: [] });
+    assert.equal(again.status, 200);
+    assert.match(JSON.stringify(again.body), /hi from vulkan/);
+    const logs = (await e.call('GET', '/logs')).body;
+    assert.match(JSON.stringify(logs), /Switching chat models to Vulkan/);
+    // Choosing Auto again lets ROCm try again
+    await e.call('PUT', '/config', { llm: { gpuBackend: 'auto' } });
+    assert.equal(e.state().llm.autoBackend, '');
   } finally { await e.stop(); }
 });

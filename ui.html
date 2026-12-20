@@ -435,9 +435,15 @@
             </label>
             <label class="f"><span>Keep a model loaded after a chat (minutes)</span><input name="keepMinutes" type="number" min="0" max="1440" /></label>
             <label class="f"><span>Context length (tokens, empty = automatic)</span><input name="contextLength" placeholder="automatic" /></label>
-            <label class="f"><span>Vulkan (extra Radeon support)</span>
-              <select name="vulkan"><option value="auto">On (Ollama's default)</option><option value="off">Off</option></select>
+            <label class="f"><span>GPU backend</span>
+              <select name="gpuBackend">
+                <option value="auto">Auto (ROCm on Radeons, Vulkan if ROCm won't start)</option>
+                <option value="rocm">ROCm / CUDA</option>
+                <option value="vulkan">Vulkan</option>
+                <option value="cpu">CPU only</option>
+              </select>
             </label>
+            <label class="f"><span>Wait for a model to load (minutes)</span><input name="loadMinutes" type="number" min="5" max="120" /></label>
             <label class="f"><span>Models folder (empty = engine-data)</span><input name="modelsDir" placeholder="e.g. /mnt/Fukuoka/ollama-models" /></label>
             <label class="f"><span>Ollama port</span><input name="port" type="number" min="1024" max="65535" /></label>
           </div>
@@ -954,7 +960,7 @@
       up ? (l.external ? 'Running (outside the engine)' : 'Running') : !l.installed ? 'Not installed' : (LABEL[l.status] || l.status));
     const loaded = (l.loaded || []).map((m) => m.name + ' (' + (m.vramMB ? gb(m.vramMB) + ' on the GPU' : 'in RAM') + (m.sizeMB > m.vramMB + 256 && m.vramMB ? ', ' + gb(m.sizeMB - m.vramMB) + ' in RAM' : '') + ')');
     $('llmLine').textContent = !l.installed && !up ? 'Ollama isn\'t installed. Install downloads its portable package (about 2 GB' + (l.vendor === 'amd' ? ', plus AMD\'s ROCm libraries' : '') + ') into the engine\'s folder.' :
-      'Ollama ' + (l.version || '') + (l.external ? ' · started outside the engine (e.g. as a service); the engine uses it as it is' : '') +
+      'Ollama ' + (l.version || '') + (l.route && !l.external ? ' · ' + ({ rocm: 'ROCm', vulkan: 'Vulkan', cpu: 'CPU only', gpu: 'GPU' }[l.route] || l.route) + (lc.gpuBackend === 'auto' && lc.autoBackend === 'vulkan' ? ' (ROCm didn\'t start here)' : '') : '') + (l.external ? ' · started outside the engine (e.g. as a service); the engine uses it as it is' : '') +
       ' · models in ' + l.modelsDir + (loaded.length ? ' · loaded now: ' + loaded.join(', ') : up ? ' · no model loaded' : '') + (l.lastError ? ' · last exit: ' + l.lastError : '');
     show($('llmJobNote'), Boolean(l.job));
     if (l.job) { $('llmJobNote').className = 'note ' + (l.job.status === 'failed' ? 'err' : l.job.status === 'done' ? 'ok' : 'info'); $('llmJobNote').textContent = l.job.name + ': ' + (l.job.status === 'running' ? (l.job.step || '…') + ' (see the log)' : l.job.status === 'failed' ? l.job.error : 'done'); }
@@ -970,7 +976,7 @@
     if (!llmDirty) {
       const f = $('llmForm').elements;
       f.shareGpu.value = lc.shareGpu || 'auto'; f.keepMinutes.value = lc.keepMinutes ?? 5; f.contextLength.value = lc.contextLength || '';
-      f.vulkan.value = lc.vulkan || 'auto'; f.modelsDir.value = lc.modelsDir || ''; f.port.value = lc.port || 11434;
+      f.gpuBackend.value = lc.gpuBackend || 'auto'; f.loadMinutes.value = lc.loadMinutes || 15; f.modelsDir.value = lc.modelsDir || ''; f.port.value = lc.port || 11434;
       f.autoStart.checked = lc.autoStart !== false; f.network.checked = Boolean(lc.network);
     }
     // Open WebUI
@@ -1064,7 +1070,7 @@
   $('llmForm').onsubmit = async (e) => {
     e.preventDefault();
     const f = e.currentTarget.elements;
-    const llm = { shareGpu: f.shareGpu.value, keepMinutes: Number(f.keepMinutes.value) || 0, contextLength: f.contextLength.value.trim(), vulkan: f.vulkan.value,
+    const llm = { shareGpu: f.shareGpu.value, keepMinutes: Number(f.keepMinutes.value) || 0, contextLength: f.contextLength.value.trim(), gpuBackend: f.gpuBackend.value, loadMinutes: Number(f.loadMinutes.value) || 15,
       modelsDir: f.modelsDir.value.trim(), port: Number(f.port.value) || 11434, autoStart: f.autoStart.checked, network: f.network.checked };
     try { await call('PUT', '/config', { llm }); llmDirty = false; $('llmSave').disabled = true; toast('Saved ✓'); refresh(); } catch (err) { toast('⚠ ' + err.message); }
   };
