@@ -21,7 +21,7 @@ import { Readable, Transform } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import zlib from 'node:zlib';
 
-const VERSION = '0.14.1';
+const VERSION = '0.14.2';
 const IS_WIN = process.platform === 'win32';
 // WSL2 on Windows: the GPU appears as /dev/dxg (no /dev/kfd, no /sys/class/drm cards)
 const IS_WSL = process.platform === 'linux' && (fs.existsSync('/dev/dxg') || /microsoft/i.test((() => { try { return fs.readFileSync('/proc/version', 'utf8'); } catch { return ''; } })()));
@@ -103,7 +103,7 @@ function loadState() {
     video: { enabled: false, installed: false, model: VIDEO_MODEL, tier: 'auto', pauseMusic: 'auto', idleMinutes: 5, port: 8003, timings: {}, ...(s.video || {}) },
     // Local chat/text models (Ollama), next to the music model. Off until Ollama is installed from the dashboard.
     //  shareGpu: auto (the chat model gives the GPU back when the music setup needs it) | always | never
-    llm: { port: OLLAMA_PORT, network: false, keepMinutes: 5, contextLength: '', gpuBackend: s.llm?.gpuBackend || (s.llm?.vulkan === 'off' ? 'rocm' : 'auto'), autoBackend: '', loadMinutes: 15, modelsDir: '', autoStart: true, shareGpu: 'auto', version: '', ...(s.llm || {}) },
+    llm: { port: OLLAMA_PORT, network: false, keepMinutes: 5, contextLength: '', gpuBackend: s.llm?.gpuBackend || (s.llm?.vulkan === 'off' ? 'rocm' : 'auto'), autoBackend: '', loadMinutes: 15, kvCache: 'f16', modelsDir: '', autoStart: true, shareGpu: 'auto', version: '', ...(s.llm || {}) },
     // Open WebUI: a ChatGPT-style web app for the local models
     webui: { installed: false, port: WEBUI_PORT, autoStart: true, signup: false, name: 'Mirai Chat', ...(s.webui || {}), secretKey: s.webui?.secretKey || randomBytes(32).toString('hex') },
   };
@@ -2857,6 +2857,7 @@ const routes = {
         if (l.gpuBackend === 'auto' || l.gpuBackend !== state.llm.gpuBackend) state.llm.autoBackend = '';
         state.llm.gpuBackend = l.gpuBackend;
       }
+      if (['f16', 'q8_0', 'q4_0'].includes(l.kvCache)) state.llm.kvCache = l.kvCache;
       if (l.loadMinutes !== undefined) state.llm.loadMinutes = Math.max(5, Math.min(120, Number(l.loadMinutes) || 15));
       if (l.modelsDir !== undefined) {
         const d = String(l.modelsDir).trim();

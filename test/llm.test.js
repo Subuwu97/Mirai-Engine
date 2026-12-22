@@ -75,6 +75,9 @@ test('Ollama and Open WebUI environments', () => {
   assert.equal(big.OLLAMA_VULKAN, '0');
   assert.equal(big.OLLAMA_KEEP_ALIVE, '0m');
   assert.equal(big.OLLAMA_MAX_LOADED_MODELS, undefined);
+  assert.equal(big.OLLAMA_KV_CACHE_TYPE, undefined);
+  const kv = ollamaEnv({ llm: { ...llm, kvCache: 'q8_0' }, gpuMB: 24 * 1024, vendor: 'amd', modelsDir: '/m' });
+  assert.equal(kv.OLLAMA_KV_CACHE_TYPE, 'q8_0'); assert.equal(kv.OLLAMA_FLASH_ATTENTION, '1');
   const w = webuiEnv({ webui: { secretKey: 'k', signup: false }, ollamaUrl: 'http://127.0.0.1:11434', dataDir: '/d' });
   assert.equal(w.OLLAMA_BASE_URL, 'http://127.0.0.1:11434');
   assert.equal(w.WEBUI_SECRET_KEY, 'k');

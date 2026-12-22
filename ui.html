@@ -443,6 +443,13 @@
                 <option value="cpu">CPU only</option>
               </select>
             </label>
+            <label class="f"><span>Conversation memory (KV cache)</span>
+              <select name="kvCache">
+                <option value="f16">Full precision (default)</option>
+                <option value="q8_0">Compact: about 2× the context, same quality</option>
+                <option value="q4_0">Smallest: about 4× the context, a little less accurate</option>
+              </select>
+            </label>
             <label class="f"><span>Wait for a model to load (minutes)</span><input name="loadMinutes" type="number" min="5" max="120" /></label>
             <label class="f"><span>Models folder (empty = engine-data)</span><input name="modelsDir" placeholder="e.g. /mnt/Fukuoka/ollama-models" /></label>
             <label class="f"><span>Ollama port</span><input name="port" type="number" min="1024" max="65535" /></label>
@@ -976,7 +983,7 @@
     if (!llmDirty) {
       const f = $('llmForm').elements;
       f.shareGpu.value = lc.shareGpu || 'auto'; f.keepMinutes.value = lc.keepMinutes ?? 5; f.contextLength.value = lc.contextLength || '';
-      f.gpuBackend.value = lc.gpuBackend || 'auto'; f.loadMinutes.value = lc.loadMinutes || 15; f.modelsDir.value = lc.modelsDir || ''; f.port.value = lc.port || 11434;
+      f.gpuBackend.value = lc.gpuBackend || 'auto'; f.loadMinutes.value = lc.loadMinutes || 15; f.kvCache.value = lc.kvCache || 'f16'; f.modelsDir.value = lc.modelsDir || ''; f.port.value = lc.port || 11434;
       f.autoStart.checked = lc.autoStart !== false; f.network.checked = Boolean(lc.network);
     }
     // Open WebUI
@@ -1070,7 +1077,7 @@
   $('llmForm').onsubmit = async (e) => {
     e.preventDefault();
     const f = e.currentTarget.elements;
-    const llm = { shareGpu: f.shareGpu.value, keepMinutes: Number(f.keepMinutes.value) || 0, contextLength: f.contextLength.value.trim(), gpuBackend: f.gpuBackend.value, loadMinutes: Number(f.loadMinutes.value) || 15,
+    const llm = { shareGpu: f.shareGpu.value, keepMinutes: Number(f.keepMinutes.value) || 0, contextLength: f.contextLength.value.trim(), gpuBackend: f.gpuBackend.value, loadMinutes: Number(f.loadMinutes.value) || 15, kvCache: f.kvCache.value,
       modelsDir: f.modelsDir.value.trim(), port: Number(f.port.value) || 11434, autoStart: f.autoStart.checked, network: f.network.checked };
     try { await call('PUT', '/config', { llm }); llmDirty = false; $('llmSave').disabled = true; toast('Saved ✓'); refresh(); } catch (err) { toast('⚠ ' + err.message); }
   };
